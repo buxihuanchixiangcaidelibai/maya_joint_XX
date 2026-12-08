@@ -12,13 +12,17 @@ Usage in Maya's Python tab:
 """
 from __future__ import absolute_import, division, print_function
 
+import importlib
+import math
 import re
+import sys
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
 import maya.OpenMayaUI as omui
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import wrapInstance
 
 
@@ -27,12 +31,51 @@ DRIVER_DISPLAY_LAYER = "QuaternionCorrectiveDrivers_LYR"
 SKIN_DISPLAY_LAYER = "QuaternionCorrectiveSkin_LYR"
 CORRECTIVE_RADIUS_OFFSET = 0.5
 MANUAL_DRIVE_VERSION = 3
+CREATE_PRESETS = {
+    "hip": {
+        "label": "髋部",
+        "rotation_axis": "Z", "bend_direction": "+", "surface_axes": ("Y", "Z"),
+        "surface_inputs": {"Z": {"rotation_axis": "Y", "bend_direction": "+"}},
+        "multipliers": {
+            "PosY": {"Y": -0.23},
+            "NegY": {"Y": 2.52},
+            "NegZ": {"Z": -2.67, "X": -0.99},
+        },
+        "hint": "以左髋为参考，一套系统同时包含抬腿和侧抬驱动。",
+    },
+    "knee_bend": {
+        "label": "膝盖弯曲",
+        "rotation_axis": "Z", "bend_direction": "-", "surface_axes": ("Y",),
+        "multipliers": {"PosY": {"Y": 1.0}, "NegY": {"Y": 0.5}},
+        "swap_right_sides": True,
+        "hint": "按膝盖弯曲设置前后两侧，识别 _R 后缀并对调两侧倍率。",
+    },
+    "elbow_bend": {
+        "label": "肘部弯曲",
+        "rotation_axis": "Z", "bend_direction": "+", "surface_axes": ("Y",),
+        "multipliers": {"NegY": {"Y": 1.77}},
+        "swap_right_sides": True,
+        "hint": "主要推起肘部的一侧，识别 _R 后缀并对调两侧倍率。",
+    },
+}
 DRIVER_CHANNEL_GROUPS = (
     ("旋转", ("rotateX", "rotateY", "rotateZ")),
     ("位移", ("translateX", "translateY", "translateZ")),
     ("缩放", ("scaleX", "scaleY", "scaleZ")),
 )
 DRIVER_CHANNEL_RE = re.compile(r"^(?:translate|rotate|scale)[XYZ]$")
+DRIVER_OUTPUTS = {"translate": "位移", "rotate": "旋转", "scale": "缩放"}
+TRANSFORM_MULTIPLIER_RE = re.compile(r"^qcTransform_.+_(rotate|scale)([XYZ])Multiplier$")
+DIRECTION_MULTIPLIER_PREFIX = "qcOpposite_"
+DIRECTION_MULTIPLIER_MARKER = "isQuaternionDirectionalGain"
+DIRECTION_UNDO_CHUNK = "分开调整正负修型倍率"
+POSE_HISTORY_CHUNKS = ("记录修型姿势", "添加姿势修型骨骼")
+ADDITIONAL_DRIVE_CHUNKS = ("添加方向驱动", "删除新增方向驱动", "修改新增方向驱动通道")
+ADDITIONAL_MULTIPLIER_PREFIX = "qcAdditional_"
+MULTIPLIER_CURVE_CHUNK = "编辑修型倍率渐变"
+MULTIPLIER_CURVE_ENDPOINTS = (-180.0, 180.0)
+MIRROR_CORRECTIVE_CHUNK = "镜像修型"
+COLLISION_CHUNK = "应用碰撞修型"
 
 CORRECTIVE_VALUE_RE = re.compile(
     r"^(?:quatCorrectiveWeight|quatCorrectiveRotationMoveMultiplier|"
@@ -44,7 +87,8 @@ def _corrective_value_attrs(node):
     """Returns artist-facing corrective numeric attributes on a scene node."""
     attributes = cmds.listAttr(node, userDefined=True) or []
     return sorted(attribute for attribute in attributes
-                  if CORRECTIVE_VALUE_RE.match(attribute))
+                  if (CORRECTIVE_VALUE_RE.match(attribute) or
+                      TRANSFORM_MULTIPLIER_RE.match(attribute)))
 
 
 def _connected_multiplier_info(node, attribute):
@@ -65,7 +109,7 @@ def _connected_multiplier_info(node, attribute):
         return None, move_axis
     visited = set()
     target = None
-    for _depth in range(7):
+    for _depth in range(10):
         next_queue = []
         for candidate in queue:
             if candidate in visited or not cmds.objExists(candidate):
@@ -115,7 +159,7 @@ def _friendly_input_channel(channel):
 
 
 def _friendly_driver_attr(attribute, target_driver=None, move_axis=None,
-                          input_plug=None, source_node=None):
+                          input_plug=None, source_node=None, output="translate", direction=0):
     """Converts one numeric branch into a short artist-facing UI label."""
     if attribute == "quatCorrectiveWeight":
         return "父级四元数旋转权重"
@@ -129,9 +173,10 @@ def _friendly_driver_attr(attribute, target_driver=None, move_axis=None,
             if (source_node and
                     _short(input_node) != _short(source_node)):
                 prefix = "{}：".format(_short(input_node))
-            return "{}{} → 位移 {}".format(
-                prefix, _friendly_input_channel(input_channel), move_axis)
-        return "位移 {}".format(move_axis)
+            return "{}{} → {} {}".format(
+                prefix, _friendly_input_channel(input_channel) + {1: " +", -1: " −"}.get(direction, ""),
+                DRIVER_OUTPUTS[output], move_axis)
+        return "{} {}".format(DRIVER_OUTPUTS[output], move_axis)
 
     automatic = re.match(
         r"^qc(Pos|Neg)([XYZ])Move(?:([XYZ]))?Multiplier$", attribute)
@@ -152,10 +197,10 @@ def _friendly_driver_attr(attribute, target_driver=None, move_axis=None,
 
 
 def _friendly_driver_row(attribute, target_driver=None, move_axis=None,
-                         input_plug=None, source_node=None):
+                         input_plug=None, source_node=None, output="translate", direction=0):
     """Builds one flat row containing both the bone name and drive branch."""
     branch = _friendly_driver_attr(
-        attribute, target_driver, move_axis, input_plug, source_node)
+        attribute, target_driver, move_axis, input_plug, source_node, output, direction)
     if target_driver and move_axis:
         return "{}  |  {}".format(_short(target_driver), branch)
     return "系统设置  |  {}".format(branch)
@@ -211,7 +256,7 @@ def _source_axis_world(source, axis):
     return result
 
 
-def _node_axis_in_parent_space(node, axis):
+def _node_axis_in_parent_space(node, axis, translate_plug=None):
     """Captures a unit move along ``node``'s own axis in Translate space.
 
     A plain inverse parent matrix is insufficient for modern Maya rigs:
@@ -222,7 +267,8 @@ def _node_axis_in_parent_space(node, axis):
     unit world-space move.  The original pose is restored before returning.
     """
     world_axis = _source_axis_world(node, axis)
-    rest = cmds.getAttr(node + ".translate")[0]
+    translate_plug = translate_plug or node + ".translate"
+    rest = cmds.getAttr(translate_plug)[0]
     origin = om.MVector(*cmds.xform(
         node, query=True, worldSpace=True, translation=True))
     translate_basis = []
@@ -230,18 +276,18 @@ def _node_axis_in_parent_space(node, axis):
         for index in range(3):
             sample = list(rest)
             sample[index] += 1.0
-            cmds.setAttr(node + ".translate", *sample, type="double3")
+            cmds.setAttr(translate_plug, *sample, type="double3")
             position = om.MVector(*cmds.xform(
                 node, query=True, worldSpace=True, translation=True))
             translate_basis.append(position - origin)
-            cmds.setAttr(node + ".translate", *rest, type="double3")
+            cmds.setAttr(translate_plug, *rest, type="double3")
     except RuntimeError:
         raise RuntimeError(
             "{} 的 Translate 无法读取局部轴；请确认位移通道未锁定且没有已有连接。".format(
                 _short(node)))
     finally:
         try:
-            cmds.setAttr(node + ".translate", *rest, type="double3")
+            cmds.setAttr(translate_plug, *rest, type="double3")
         except RuntimeError:
             pass
 
@@ -295,7 +341,7 @@ def _record_axis_metadata(node, rotation_axis, primary_axis, move_axes):
         raise RuntimeError("{} 不是有效的主移动轴。".format(primary_axis))
     requested = set(axis for axis in move_axes if axis in axes)
     requested.add(primary_axis)
-    if rotation_axis in axes:
+    if rotation_axis in ("X", "Y", "Z"):
         _set_locked_axis_attr(
             node, "qcRotationAxis", axes.index(rotation_axis), "enum",
             enumName="X:Y:Z")
@@ -397,7 +443,7 @@ def _legacy_corrective_root_matches_source(root, source):
     return False
 
 
-def _corrective_root_for_source(source):
+def _corrective_root_for_source(source, record_source=True):
     """Finds a source joint's driver root using metadata, with legacy migration."""
     if not cmds.objExists(source) or cmds.nodeType(source) != "joint":
         raise RuntimeError("{} 不是有效的源关节。".format(source))
@@ -433,7 +479,8 @@ def _corrective_root_for_source(source):
             "{} 对应到多个驱动根骨骼，请先清理重复的修型系统：{}。".format(
                 _short(source), "、".join(_short(node) for node in unique)))
     root = unique[0]
-    _record_corrective_root_source(root, source)
+    if record_source:
+        _record_corrective_root_source(root, source)
     return root
 
 
@@ -627,8 +674,7 @@ def _movement_branch_nodes(multiplier_node, attribute,
                            target_driver=None, move_axis=None):
     """Returns the exact distance/angle branch for one target movement axis."""
     plug = "{}.{}".format(multiplier_node, attribute)
-    destinations = cmds.listConnections(
-        plug, source=False, destination=True, plugs=True) or []
+    destinations = _multiplier_destinations(plug)
     candidates = []
     for destination in destinations:
         destination_node, destination_attr = destination.rsplit(".", 1)
@@ -644,13 +690,20 @@ def _movement_branch_nodes(multiplier_node, attribute,
                 candidates.append((destination_node, angle_node))
     if target_driver:
         for distance_node, angle_node in candidates:
-            vectors = cmds.listConnections(
-                distance_node, source=False, destination=True,
-                type="multiplyDivide") or []
+            output = _movement_offset_output(distance_node)
+            vectors = cmds.listConnections(output, source=False, destination=True,
+                                          type="multiplyDivide", skipConversionNodes=True) or []
             for vector in vectors:
                 if move_axis and _vector_node_axis(vector) != move_axis:
                     continue
                 if _branch_reaches_target(vector, target_driver):
+                    return distance_node, angle_node
+            for signed_distance in cmds.listConnections(
+                    output, source=False, destination=True, type="multDoubleLinear",
+                    skipConversionNodes=True) or []:
+                axis = re.search(r"_([XYZ])SignedRotationMoveDistance\d*$", _short(signed_distance))
+                if (axis and (not move_axis or axis.group(1) == move_axis) and
+                        _branch_reaches_target(signed_distance, target_driver)):
                     return distance_node, angle_node
         # A target was supplied, so silently falling back to another branch
         # would rewire the wrong corrective joint in legacy/duplicated graphs.
@@ -658,6 +711,422 @@ def _movement_branch_nodes(multiplier_node, attribute,
     if candidates:
         return candidates[0]
     return None, None
+
+
+def _plug_source(plug):
+    return cmds.connectionInfo(plug, sourceFromDestination=True) or ""
+
+
+def _multiplier_curve(plug):
+    if not plug or not cmds.objExists(plug):
+        return None
+    curve = _plug_source(plug).rsplit(".", 1)[0]
+    if curve and cmds.objExists(curve + ".qcFixedMultiplier") and cmds.nodeType(curve) == "animCurveUU":
+        return curve
+    return None
+
+
+def _curve_rotation_input(plug):
+    return bool(plug and re.fullmatch(r"rotate[XYZ]", plug.rsplit(".", 1)[-1]) and cmds.objExists(plug))
+
+
+def _rotation_degrees(plug):
+    return om.MAngle(cmds.getAttr(plug), om.MAngle.uiUnit()).asDegrees()
+
+
+def _create_multiplier_curve(plug, driver_input, angles=()):
+    if not _curve_rotation_input(driver_input):
+        raise RuntimeError("请选择由关节旋转驱动的倍率。")
+    if not cmds.objExists(plug) or cmds.getAttr(plug, lock=True) or _plug_source(plug):
+        raise RuntimeError("这条倍率已锁定或已有输入连接。")
+    saved = float(cmds.getAttr(plug))
+    owner, attr = plug.rsplit(".", 1)
+    name = "{}_{}_AngleCurve".format(_short(owner), attr)
+    curve = cmds.createNode("animCurveUU", name=name)
+    conversion = None
+    try:
+        cmds.addAttr(curve, longName="qcFixedMultiplier", attributeType="double", defaultValue=saved)
+        cmds.setAttr(curve + ".qcFixedMultiplier", lock=True)
+        cmds.addAttr(curve, longName="qcAngleConverter", attributeType="message")
+        conversion = cmds.createNode("unitConversion", name=curve + "_Degrees")
+        _connect(driver_input, conversion + ".input")
+        cmds.setAttr(conversion + ".conversionFactor", math.degrees(1.0))
+        _connect(conversion + ".output", curve + ".input")
+        _connect(conversion + ".message", curve + ".qcAngleConverter")
+        for angle in sorted(set(MULTIPLIER_CURVE_ENDPOINTS).union(angles)):
+            cmds.setKeyframe(curve, float=angle, value=saved,
+                             inTangentType="auto", outTangentType="auto")
+        cmds.connectAttr(curve + ".output", plug)
+    except RuntimeError:
+        cmds.delete([node for node in (curve, conversion) if node and cmds.objExists(node)])
+        raise
+    return curve
+
+
+def _delete_multiplier_curve(plug, restore=True):
+    curve = _multiplier_curve(plug)
+    if not curve:
+        return
+    fixed = cmds.getAttr(curve + ".qcFixedMultiplier")
+    converters = cmds.listConnections(curve + ".qcAngleConverter", source=True, destination=False) or []
+    cmds.delete([curve] + converters)
+    if restore:
+        cmds.setAttr(plug, fixed)
+
+
+def _delete_unused_multiplier(plug):
+    if not plug or not cmds.objExists(plug) or cmds.listConnections(plug, source=False, destination=True):
+        return False
+    _delete_multiplier_curve(plug, restore=False)
+    if cmds.listConnections(plug, source=True, destination=False):
+        return False
+    cmds.deleteAttr(plug)
+    return True
+
+
+def _rewire_multiplier_curves(gain_input, driver_input):
+    curves = [_multiplier_curve(plug) for _side, plug in _gain_multipliers(gain_input)]
+    for curve in filter(None, curves):
+        converters = cmds.listConnections(curve + ".qcAngleConverter", source=True, destination=False) or []
+        if converters:
+            _connect(driver_input, converters[0] + ".input")
+
+
+def _movement_offset_output(distance):
+    for node in cmds.listConnections(distance + ".output", source=False, destination=True,
+                                     type="plusMinusAverage", skipConversionNodes=True) or []:
+        if cmds.objExists(node + ".isQuaternionAdditionalMix"):
+            return node + ".output1D"
+    return distance + ".output"
+
+
+def _additional_drives(gain):
+    return [node for node in cmds.listConnections(gain + ".message", source=False,
+                                                  destination=True, type="multDoubleLinear") or []
+            if cmds.objExists(node + ".qcAdditionalBase")]
+
+
+def _additional_nodes(drive):
+    return [drive] + (cmds.listConnections(drive + ".qcAdditionalNodes", source=True,
+                                          destination=False) or [])
+
+
+def _track_direction_drive_nodes(drive, graph):
+    cmds.addAttr(drive, longName="qcAdditionalNodes", attributeType="message", multi=True)
+    for index, node in enumerate(node for node in graph if node != drive):
+        _connect(node + ".message", "{}.qcAdditionalNodes[{}]".format(drive, index))
+
+
+def _additional_definition(drive):
+    attr = _plug_source(drive + ".input2").rsplit(".", 1)[-1]
+    channel = cmds.getAttr(drive + ".qcAdditionalChannel")
+    positive = cmds.getAttr(drive + ".qcAdditionalPositive")
+    return attr, channel, bool(positive)
+
+
+def _additional_input(drive):
+    angle = _plug_source(drive + ".input1").rsplit(".", 1)[0]
+    return _upstream_transform_channel(angle) if angle else None
+
+
+def _single_bend_direction(angle):
+    clamp = _plug_source(angle + ".input1").rsplit(".", 1)[0]
+    if not clamp or cmds.nodeType(clamp) != "clamp" or cmds.getAttr(clamp + ".minR") != 0.0:
+        return None
+    source = _plug_source(clamp + ".inputR").rsplit(".", 1)[0]
+    if not source:
+        return None
+    positive = True
+    while cmds.objExists(source):
+        if cmds.nodeType(source) == "unitConversion":
+            if cmds.getAttr(source + ".conversionFactor") < 0.0:
+                positive = not positive
+            source = _plug_source(source + ".input").rsplit(".", 1)[0]
+        elif cmds.nodeType(source) == "multDoubleLinear" and "_NegativeBend" in _short(source):
+            positive = not positive
+            source = _plug_source(source + ".input1").rsplit(".", 1)[0]
+        else:
+            break
+    return positive
+
+
+def _check_additional_rotation(base, source_plug, positive, editing=None):
+    """A source channel and sign can drive an output through one extra branch."""
+    for other in _additional_drives(base):
+        if other == editing:
+            continue
+        _attr, _channel, other_positive = _additional_definition(other)
+        if (other_positive == positive and
+                _normalized_scene_plug(_additional_input(other)) == source_plug):
+            raise RuntimeError("同一连接方向已有一条新增驱动，可以直接调整那一行的倍率。")
+    if base != editing and cmds.nodeType(base) == "multDoubleLinear":
+        angle = _plug_source(base + ".input1").rsplit(".", 1)[0]
+        if (angle and _single_bend_direction(angle) == positive and
+                _normalized_scene_plug(_upstream_transform_channel(angle)) == source_plug):
+            raise RuntimeError("原有驱动已经使用这个方向，可以直接调整原有倍率。")
+
+
+def _add_direction_drive(owner, attribute, target, axis, output, source, channel,
+                         positive, value=0.0, saved_attribute=None, base_distance=None):
+    """Adds a one-sided input to a bone channel while retaining its original drive."""
+    _validate_transform_drive_input(source, channel)
+    if _driver_pose(target):
+        raise RuntimeError("请选择由关节旋转驱动的项目。")
+    gain_input, signed_input = _gain_input_for_branch(owner, attribute, target, axis, output)
+    if not gain_input:
+        raise RuntimeError("找不到所选项目的计算链接。")
+    base = gain_input.rsplit(".", 1)[0]
+    source_plug = _normalized_scene_plug(source + "." + channel)
+    _check_additional_rotation(base, source_plug, positive)
+
+    destinations = []
+    if output == "translate":
+        angle = signed_input.rsplit(".", 1)[0]
+        if base_distance is None:
+            base_distance = cmds.getAttr(angle + ".input2")
+        combined = _movement_offset_output(base)
+        if combined == base + ".output":
+            destinations = cmds.listConnections(combined, source=False, destination=True,
+                                                plugs=True) or []
+            if not destinations or any(cmds.getAttr(plug, lock=True) for plug in destinations):
+                raise RuntimeError("现有位移输出没有可用的连接位置。")
+            total = None
+        else:
+            total = combined.rsplit(".", 1)[0]
+    else:
+        rest_nodes = [node for node in _owned_transform_drive_nodes(base)
+                      if cmds.nodeType(node) == "plusMinusAverage"]
+        if len(rest_nodes) != 1 or not cmds.isConnected(base + ".outputX", rest_nodes[0] + ".input1D[1]"):
+            raise RuntimeError("找不到现有驱动的偏移求和节点。")
+        total = rest_nodes[0]
+        rest = cmds.getAttr(total + ".input1D[0]")
+        if base_distance is None:
+            base_distance = 0.1 if output == "rotate" else rest / 900.0
+
+    side = "Pos" if positive else "Neg"
+    stem = "{}{}_{}{}".format(ADDITIONAL_MULTIPLIER_PREFIX, attribute, side, channel[-1])
+    extra_attr = saved_attribute or stem + "Multiplier"
+    index = 1
+    while not saved_attribute and cmds.objExists(owner + "." + extra_attr):
+        extra_attr = "{}_{}Multiplier".format(stem, index)
+        index += 1
+    plug = _ensure_attr(owner, extra_attr, 0.0, -10.0, 10.0)
+    if not saved_attribute:
+        cmds.setAttr(plug, value)
+    label = "{}Additional{}{}".format(_short(base).rsplit(":", 1)[-1], side, channel[-1])
+    drive, graph = _make_rotation_distance(source, label, channel[-1], positive, base_distance, plug)
+    cmds.addAttr(drive, longName="qcAdditionalBase", attributeType="message")
+    _track_direction_drive_nodes(drive, graph)
+    cmds.addAttr(drive, longName="qcAdditionalPositive", attributeType="bool", defaultValue=positive)
+    _set_locked_string_attr(drive, "qcAdditionalChannel", channel)
+    _connect(base + ".message", drive + ".qcAdditionalBase")
+    if destinations:
+        total = cmds.createNode("plusMinusAverage", name=_short(base) + "_AdditionalSum")
+        _set_boolean_marker(total, "isQuaternionAdditionalMix")
+        _connect(base + ".output", total + ".input1D[0]")
+        for destination in destinations:
+            _connect(total + ".output1D", destination)
+    slots = cmds.getAttr(total + ".input1D", multiIndices=True) or []
+    _connect(drive + ".output", "{}.input1D[{}]".format(total, max(slots, default=-1) + 1))
+    return drive, extra_attr
+
+
+def _rewire_additional_rotation(drive, source, channel):
+    """Switch the input of a one-sided direction drive while retaining its sign."""
+    _validate_transform_drive_input(source, channel)
+    independent = cmds.objExists(drive + ".isQuaternionIndependentDirectionDrive")
+    if not independent and not cmds.objExists(drive + ".qcAdditionalBase"):
+        raise RuntimeError("这条新增方向驱动已不存在。")
+    source_plug = _normalized_scene_plug(source + "." + channel)
+    if _normalized_scene_plug(_additional_input(drive)) == source_plug:
+        return source_plug
+    base = drive if independent else _plug_source(drive + ".qcAdditionalBase").rsplit(".", 1)[0]
+    angle = _plug_source(drive + ".input1").rsplit(".", 1)[0]
+    clamp = _plug_source(angle + ".input1").rsplit(".", 1)[0] if angle else ""
+    private_nodes = _additional_nodes(drive)
+    if (not base or angle not in private_nodes or clamp not in private_nodes or
+            cmds.nodeType(clamp) != "clamp"):
+        raise RuntimeError("找不到这条新增方向驱动的角度节点。")
+
+    positive = _single_bend_direction(angle) if independent else _additional_definition(drive)[2]
+    if positive is None:
+        raise RuntimeError("找不到这条方向驱动的旋转正负方向。")
+    _check_additional_rotation(base, source_plug, positive, editing=drive)
+    clamp_input = clamp + ".inputR"
+    previous = _plug_source(clamp_input).rsplit(".", 1)[0]
+    previous_input = previous
+    if (previous and cmds.nodeType(previous) == "unitConversion" and
+            cmds.listConnections(previous + ".output", source=False, destination=True,
+                                 plugs=True) == [clamp_input]):
+        converter = previous
+        previous_input = _plug_source(converter + ".input").rsplit(".", 1)[0]
+    else:
+        converter = cmds.createNode("unitConversion", name=_short(drive) + "_RotationInput", skipSelect=True)
+    if converter not in private_nodes:
+        indices = cmds.getAttr(drive + ".qcAdditionalNodes", multiIndices=True) or []
+        _connect(converter + ".message", "{}.qcAdditionalNodes[{}]".format(drive, max(indices, default=-1) + 1))
+    _connect(source_plug, converter + ".input")
+    _connect(converter + ".output", clamp_input)
+    cmds.setAttr(converter + ".conversionFactor", math.degrees(1.0 if positive else -1.0))
+    _rewire_multiplier_curves(drive + ".input2", source_plug)
+    if not independent:
+        _set_locked_string_attr(drive, "qcAdditionalChannel", channel)
+
+    # A legacy negative-bend node can now be replaced by the signed converter.
+    if (previous_input in private_nodes and cmds.objExists(previous_input) and
+            cmds.nodeType(previous_input) == "multDoubleLinear" and
+            "_NegativeBend" in _short(previous_input) and
+            not cmds.listConnections(previous_input + ".output", source=False, destination=True)):
+        upstream = _plug_source(previous_input + ".input1").rsplit(".", 1)[0]
+        cmds.delete(previous_input)
+        _delete_orphaned_channel_node(upstream)
+    _delete_orphaned_channel_node(previous_input)
+    return source_plug
+
+
+def _remove_additional_drive(drive):
+    if not cmds.objExists(drive + ".qcAdditionalBase"):
+        return
+    base = _plug_source(drive + ".qcAdditionalBase").rsplit(".", 1)[0]
+    multiplier = _plug_source(drive + ".input2")
+    for plug in cmds.listConnections(drive + ".output", source=False, destination=True,
+                                     plugs=True, skipConversionNodes=True) or []:
+        if ".input1D[" in plug:
+            cmds.removeMultiInstance(plug, b=True)
+    cmds.delete(_additional_nodes(drive))
+    _delete_unused_multiplier(multiplier)
+    if base and cmds.nodeType(base) == "multDoubleLinear" and not _additional_drives(base):
+        combined = _movement_offset_output(base)
+        if combined != base + ".output":
+            for plug in cmds.listConnections(combined, source=False, destination=True,
+                                            plugs=True) or []:
+                _connect(base + ".output", plug)
+            cmds.delete(combined.rsplit(".", 1)[0])
+
+
+def _direction_selector(node):
+    return cmds.nodeType(node) == "condition" and cmds.attributeQuery(
+        DIRECTION_MULTIPLIER_MARKER, node=node, exists=True)
+
+
+def _multiplier_destinations(plug):
+    """Follows a multiplier through its optional positive/negative selector."""
+    destinations = []
+    for target in cmds.listConnections(
+            plug, source=False, destination=True, plugs=True) or []:
+        node = target.rsplit(".", 1)[0]
+        if cmds.nodeType(node) == "multDoubleLinear" and target.endswith(".input1"):
+            selectors = cmds.listConnections(node + ".output", source=False,
+                                             destination=True, type="condition") or []
+            node = next((item for item in selectors if _direction_selector(item)), node)
+        if _direction_selector(node):
+            destinations.extend(cmds.listConnections(
+                node + ".outColorR", source=False, destination=True, plugs=True) or [])
+        else:
+            destinations.append(target)
+    return destinations
+
+
+def _gain_multipliers(gain_input):
+    """Returns (input direction, artist attribute) for the gain socket."""
+    source = _plug_source(gain_input)
+    if not source:
+        return []
+    node = source.rsplit(".", 1)[0]
+    if not _direction_selector(node):
+        return [(None, source)]
+    positive = _plug_source(node + ".colorIfTrueR")
+    inverted = _plug_source(node + ".colorIfFalseR")
+    negative = _plug_source(inverted.rsplit(".", 1)[0] + ".input1") if inverted else ""
+    return [(side, plug) for side, plug in ((1, positive), (-1, negative)) if plug]
+
+
+def _gain_extra_nodes(gain_input):
+    source = _plug_source(gain_input)
+    node = source.rsplit(".", 1)[0]
+    if not node or not _direction_selector(node):
+        return []
+    negate = _plug_source(node + ".colorIfFalseR")
+    return [node] + ([negate.rsplit(".", 1)[0]] if negate else [])
+
+
+def _gain_input_for_branch(owner, attribute, target, axis, output):
+    if output == "translate":
+        gain, angle = _movement_branch_nodes(owner, attribute, target, axis)
+        return (gain + ".input2", angle + ".input1") if gain and angle else (None, None)
+    gain, _target, _channel = _transform_drive_info(owner, attribute)
+    if gain:
+        input_node = _plug_source(gain + ".input1X").rsplit(".", 1)[0]
+        if input_node and cmds.nodeType(input_node) == "unitConversion":
+            return gain + ".input2X", input_node + ".input"
+    return None, None
+
+
+def _signed_movement_input(angle_input):
+    """Uses a private symmetric clamp if the existing branch only reads one bend."""
+    source = _plug_source(angle_input)
+    clamp = source.rsplit(".", 1)[0]
+    if not clamp or cmds.nodeType(clamp) != "clamp" or cmds.getAttr(clamp + ".minR") != 0.0:
+        return None, None
+    bend = _plug_source(clamp + ".inputR")
+    if not bend:
+        return None, None
+    flip = bend.rsplit(".", 1)[0]
+    active_side = 1
+    if (cmds.nodeType(flip) == "multDoubleLinear" and
+            "_NegativeBend" in _short(flip)):
+        bend = _plug_source(flip + ".input1")
+        if not bend:
+            return None, None
+        active_side = -1
+    maximum = cmds.getAttr(clamp + ".maxR")
+    signed_clamp = cmds.createNode("clamp", name=clamp + "_BothDirections")
+    cmds.setAttr(signed_clamp + ".minR", -maximum)
+    cmds.setAttr(signed_clamp + ".maxR", maximum)
+    _connect(bend, signed_clamp + ".inputR")
+    _connect(signed_clamp + ".outputR", angle_input)
+    return active_side, clamp
+
+
+def _enable_directional_gain(owner, attribute, target, axis, output, saved=None):
+    """Keeps the original multiplier and installs a second editable gain."""
+    gain_input, signed_input = _gain_input_for_branch(owner, attribute, target, axis, output)
+    original = owner + "." + attribute
+    if not gain_input or not _plug_source(signed_input):
+        raise RuntimeError("找不到这条驱动的输入或倍率连接。")
+    if _gain_extra_nodes(gain_input):
+        return
+    if cmds.getAttr(gain_input, lock=True):
+        raise RuntimeError("这条驱动的倍率输入已锁定。")
+    if _normalized_scene_plug(_plug_source(gain_input)) != _normalized_scene_plug(original):
+        raise RuntimeError("找不到这条驱动的原倍率属性。")
+
+    side, old_clamp = (_signed_movement_input(signed_input)
+                       if output == "translate" else (None, None))
+    if saved:
+        side = saved[0]
+    value = -cmds.getAttr(original) if side is None else 0.0
+    opposite_attr = DIRECTION_MULTIPLIER_PREFIX + attribute
+    opposite = _ensure_attr(owner, opposite_attr, 0.0, min(-10.0, value), max(10.0, value))
+    if not saved and cmds.getAttr(opposite, settable=True):
+        cmds.setAttr(opposite, value)
+    positive, negative = ((opposite, original) if side == -1 else (original, opposite))
+
+    prefix = gain_input.rsplit(".", 1)[0]
+    selector = cmds.createNode("condition", name=prefix + "_DirectionGain")
+    _set_boolean_marker(selector, DIRECTION_MULTIPLIER_MARKER)
+    cmds.setAttr(selector + ".operation", 3)  # Greater or equal to zero.
+    # Use the signed input before the per-degree factor, including any neutral
+    # offset. The negative gain is inverted once so both sliders use magnitude.
+    _connect(signed_input, selector + ".firstTerm")
+    _connect(positive, selector + ".colorIfTrueR")
+    negate = cmds.createNode("multDoubleLinear", name=prefix + "_NegativeGain")
+    cmds.setAttr(negate + ".input2", -1.0)
+    _connect(negative, negate + ".input1")
+    _connect(negate + ".output", selector + ".colorIfFalseR")
+    _connect(selector + ".outColorR", gain_input)
+    if old_clamp:
+        _delete_orphaned_channel_node(old_clamp)
 
 
 def _upstream_transform_channel(start_node):
@@ -780,12 +1249,21 @@ def rewire_movement_branch(multiplier_node, attribute, target_driver,
             source_channel, node=source_node, exists=True):
         raise RuntimeError(
             "{} 没有 {} 通道。".format(_short(source_node), source_channel))
-    _distance, angle_node = _movement_branch_nodes(
+    distance, angle_node = _movement_branch_nodes(
         multiplier_node, attribute, target_driver, move_axis)
     if not angle_node:
         raise RuntimeError("找不到该驱动项的角度/距离换算节点。")
 
+    if cmds.objExists(distance + ".isQuaternionIndependentDirectionDrive"):
+        actual_plug = _rewire_additional_rotation(distance, source_node, source_channel)
+        _record_branch_input(target_driver, move_axis, source_node, source_channel)
+        return actual_plug
+
     source_plug = "{}.{}".format(source_node, source_channel)
+    gain_input = distance + ".input2"
+    if not _curve_rotation_input(source_plug) and any(
+            _multiplier_curve(plug) for _side, plug in _gain_multipliers(gain_input)):
+        raise RuntimeError("请先在“倍率渐变”页恢复固定倍率，再切换到位移或缩放输入。")
     previous_inputs = cmds.listConnections(
         angle_node + ".input1",
         source=True, destination=False, plugs=True) or []
@@ -823,6 +1301,7 @@ def rewire_movement_branch(multiplier_node, attribute, target_driver,
                 actual_plug, source_long, source_channel))
     _record_branch_input(
         target_driver, move_axis, source_node, source_channel)
+    _rewire_multiplier_curves(gain_input, actual_plug)
 
     for previous in previous_inputs:
         previous_node = previous.rsplit(".", 1)[0]
@@ -834,7 +1313,9 @@ def rewire_movement_branch(multiplier_node, attribute, target_driver,
 def _vector_node_axis(vector_node):
     """Finds the named or evaluated movement axis of a vector node."""
     name = _short(vector_node)
-    match = re.search(r"_Secondary([XYZ])(?:_|$)", name)
+    match = re.search(r"_([XYZ])OwnAxisMoveVector(?:\d+|_Mirror\d+)?$", name)
+    if not match:
+        match = re.search(r"_Secondary([XYZ])(?:_|$)", name)
     if not match:
         match = re.search(r"_QC_(?:Pos|Neg)([XYZ])(?:_|$)", name)
     if match:
@@ -1154,7 +1635,6 @@ def _make_rotation_delta_distance(source, label, rotation_axis, base_distance,
     prefix = _short(source) + "_QC_" + label
     rotate_plug = source + ".rotate" + rotation_axis
     reference_angle = cmds.getAttr(rotate_plug)
-
     delta = cmds.createNode("addDoubleLinear", name=prefix + "_RotationDelta")
     cmds.setAttr(delta + ".input1", -reference_angle)
     _connect(rotate_plug, delta + ".input2")
@@ -1533,6 +2013,8 @@ def _capture_manual_graph_state(driver):
 
     for plug in multiplier_plugs:
         multiplier_node, attribute = plug.rsplit(".", 1)
+        if attribute.startswith((DIRECTION_MULTIPLIER_PREFIX, ADDITIONAL_MULTIPLIER_PREFIX)):
+            continue
         target, move_axis = _connected_multiplier_info(
             multiplier_node, attribute)
         if target and not _same_node(target, driver):
@@ -1541,8 +2023,19 @@ def _capture_manual_graph_state(driver):
             move_axis = primary_axis
         if move_axis not in ("X", "Y", "Z"):
             continue
-        _distance_node, angle_node = _movement_branch_nodes(
+        distance_node, angle_node = _movement_branch_nodes(
             multiplier_node, attribute, driver, move_axis)
+        direction = None
+        additions = []
+        if distance_node:
+            for side, gain_plug in _gain_multipliers(distance_node + ".input2"):
+                if side is not None and gain_plug.rsplit(".", 1)[-1] == attribute:
+                    direction = (side,)
+            for added in _additional_drives(distance_node):
+                added_attribute, _channel, positive = _additional_definition(added)
+                input_plug = _additional_input(added)
+                if added_attribute and input_plug:
+                    additions.append((added_attribute, input_plug, positive))
         base_distance = None
         if angle_node and cmds.objExists(angle_node + ".input2"):
             base_distance = float(cmds.getAttr(angle_node + ".input2"))
@@ -1550,6 +2043,8 @@ def _capture_manual_graph_state(driver):
             "plug": _normalized_scene_plug(plug),
             "value": float(cmds.getAttr(plug)),
             "base_distance": base_distance,
+            "direction": direction,
+            "additions": additions,
             "input_plug": _movement_branch_input(
                 multiplier_node, attribute, driver, move_axis),
         }
@@ -1647,6 +2142,14 @@ def _restore_migrated_manual_branches(driver, source, settings, state):
             rewire_movement_branch(
                 multiplier_node, attribute, driver, move_axis,
                 input_node, input_channel)
+        if record.get("direction"):
+            _enable_directional_gain(multiplier_node, attribute, driver, move_axis,
+                                     "translate", saved=record["direction"])
+        for added_attribute, input_plug, positive in record.get("additions", []):
+            input_node, channel = input_plug.rsplit(".", 1)
+            _add_direction_drive(multiplier_node, attribute, driver, move_axis,
+                                 "translate", input_node, channel, positive,
+                                 saved_attribute=added_attribute)
 
     # Custom inputs may currently be away from their neutral value.  Rebase the
     # rest translation so upgrading never moves the visible corrective joint.
@@ -1747,6 +2250,21 @@ def _record_driver_skin_pair(driver, skin):
     if not cmds.attributeQuery(attribute, node=driver, exists=True):
         cmds.addAttr(driver, longName=attribute, attributeType="message")
     _connect(skin + ".message", driver + "." + attribute)
+
+
+def _driver_pose(driver):
+    if not driver or not cmds.objExists(driver + ".qcPose"):
+        return None
+    nodes = cmds.listConnections(driver + ".qcPose", source=True, destination=False) or []
+    return nodes[0] if nodes else None
+
+
+def _pose_source(pose):
+    if not pose or not cmds.objExists(pose + ".qcPoseSource"):
+        return None
+    nodes = cmds.listConnections(pose + ".qcPoseSource", source=True, destination=False,
+                                 type="joint") or []
+    return (cmds.ls(nodes[0], long=True) or [nodes[0]])[0] if nodes else None
 
 
 def create_manual_corrective_pair(template, source, settings):
@@ -1888,13 +2406,22 @@ def create_manual_corrective_pair(template, source, settings):
     skin = (existing_skins[0] if existing_skins else
             _make_skin_joint(driver, skin_parent, skin_name))
     _record_driver_skin_pair(driver, skin)
-    return driver, skin, tuple(graph_nodes)
+    owner, rotation_source, rotation_channel = _transform_drive_source(driver)
+    transform_nodes = _ensure_default_transform_drives(
+        driver, owner, rotation_source, rotation_channel)
+    return driver, skin, tuple(graph_nodes) + tuple(transform_nodes)
 
 
 def _surface_driver_from_selection(node):
     """Resolves a selected driver or constrained skin joint to its surface driver."""
     if cmds.objExists(node) and cmds.attributeQuery("isQuaternionSurfaceDriver", node=node, exists=True):
         return node
+    if cmds.objExists(node + ".isQuaternionCorrectiveSkinJoint"):
+        for plug in cmds.listConnections(node + ".message", source=False, destination=True,
+                                         plugs=True, type="joint") or []:
+            driver, attr = plug.rsplit(".", 1)
+            if attr == "qcSkinJoint" and cmds.objExists(driver + ".isQuaternionSurfaceDriver"):
+                return driver
     constraints = cmds.listConnections(node, source=True, destination=False, type="parentConstraint") or []
     for constraint in constraints:
         for target in cmds.parentConstraint(constraint, query=True, targetList=True) or []:
@@ -1972,13 +2499,21 @@ def _skin_joints_for_driver(driver):
     return result
 
 
-def _surface_driver_move_graph(driver):
+def _surface_driver_move_graph(driver, include_disconnected=False):
     """Collects the private translate graph and multiplier attrs of a driver."""
     allowed_types = {
         "plusMinusAverage", "multiplyDivide", "multDoubleLinear",
         "addDoubleLinear", "clamp", "condition", "unitConversion"}
     queue = cmds.listConnections(
         driver + ".translate", source=True, destination=False) or []
+    if not queue:
+        for axis in "XYZ":
+            queue.extend(cmds.listConnections(driver + ".translate" + axis,
+                                              source=True, destination=False) or [])
+    if not queue and include_disconnected and cmds.objExists(driver + ".qcStoredTranslateSource"):
+        source = cmds.getAttr(driver + ".qcStoredTranslateSource")
+        if source and cmds.objExists(source):
+            queue.append(source.rsplit(".", 1)[0])
     graph_nodes = []
     multiplier_plugs = []
     visited = set()
@@ -1989,6 +2524,8 @@ def _surface_driver_move_graph(driver):
         visited.add(node)
         if cmds.nodeType(node) not in allowed_types:
             continue
+        if cmds.objExists(node + ".qcMultiAxisAdjustment"):
+            continue
         graph_nodes.append(node)
         for source_plug in cmds.listConnections(
                 node, source=True, destination=False, plugs=True) or []:
@@ -1996,19 +2533,239 @@ def _surface_driver_move_graph(driver):
             if (cmds.objExists(source_node) and
                     cmds.nodeType(source_node) in allowed_types):
                 queue.append(source_node)
-            elif CORRECTIVE_VALUE_RE.match(source_attr):
+            elif (CORRECTIVE_VALUE_RE.match(source_attr.removeprefix(DIRECTION_MULTIPLIER_PREFIX)) or
+                  source_attr.startswith(ADDITIONAL_MULTIPLIER_PREFIX)):
                 multiplier_plugs.append(source_plug)
     return (list(dict.fromkeys(graph_nodes)),
             list(dict.fromkeys(multiplier_plugs)))
 
 
+def _driver_multiplier_plugs(driver):
+    """Reads the artist attributes wired to this corrective, including added inputs."""
+    _nodes, plugs = _surface_driver_move_graph(driver, include_disconnected=True)
+    for gain in cmds.listConnections(driver + ".message", source=False, destination=True,
+                                     type="multiplyDivide") or []:
+        if not cmds.objExists(gain + ".qcTransformTarget"):
+            continue
+        plugs.extend(plug for _side, plug in _gain_multipliers(gain + ".input2X"))
+        plugs.extend(_plug_source(drive + ".input2") for drive in _additional_drives(gain))
+    return sorted({_normalized_scene_plug(plug) for plug in plugs
+                   if plug and plug.rsplit(".", 1)[-1].endswith("Multiplier") and cmds.objExists(plug)})
+
+
+def _transform_drive_info(owner, attribute):
+    """Finds a rotation/scale multiplier's branch and its actual connections."""
+    match = TRANSFORM_MULTIPLIER_RE.match(attribute)
+    if not match:
+        return None, None, None
+    channel = "".join(match.groups())
+    for plug in _multiplier_destinations(owner + "." + attribute):
+        gain, socket = plug.rsplit(".", 1)
+        if socket != "input2X" or cmds.nodeType(gain) != "multiplyDivide":
+            continue
+        if not cmds.attributeQuery("qcTransformTarget", node=gain, exists=True):
+            continue
+        targets = cmds.listConnections(
+            gain + ".qcTransformTarget", source=True, destination=False) or []
+        if targets:
+            return gain, targets[0], channel
+    return None, None, channel
+
+
+def _transform_drive_source(driver):
+    """Keeps the multiplier on the rig's existing source and reuses its input."""
+    _graph, plugs = _surface_driver_move_graph(driver)
+    primary_axis = _recorded_primary_move_axis(driver)
+    if primary_axis:
+        input_plug = _recorded_branch_input(driver, primary_axis)
+    else:
+        input_plug = None
+    parents = cmds.listRelatives(driver, parent=True, fullPath=True) or []
+    root = _corrective_root_from_selection(parents[0]) if parents else None
+    owner = _recorded_corrective_root_source(root) if root else None
+    if not owner and plugs:
+        owner = plugs[0].rsplit(".", 1)[0]
+    for plug in plugs:
+        node, attr = plug.rsplit(".", 1)
+        if not input_plug:
+            input_plug = _movement_branch_input(node, attr, driver)
+    if not owner:
+        raise RuntimeError("找不到 {} 的源关节，请先恢复原有修型连接。".format(_short(driver)))
+    if input_plug and input_plug.rsplit(".", 1)[-1].startswith("rotate"):
+        source, channel = input_plug.rsplit(".", 1)
+        return owner, source, channel
+    return owner, owner, "rotate" + (_recorded_rotation_axis(driver) or "Z")
+
+
+def _validate_transform_drive_input(source, channel):
+    if not cmds.objExists(source) or channel not in ("rotateX", "rotateY", "rotateZ"):
+        raise RuntimeError("请选择有效对象的旋转 X、Y 或 Z 作为输入。")
+    if (not cmds.objExists(source + "." + channel) or
+            _inside_corrective_driver_hierarchy(source) or
+            cmds.attributeQuery("isQuaternionCorrectiveSkinJoint", node=source, exists=True)):
+        raise RuntimeError("请选择修型系统以外的旋转源，避免循环连接。")
+
+
+def _owned_transform_drive_nodes(gain):
+    return (cmds.listConnections(gain + ".qcTransformNodes",
+                                 source=True, destination=False) or [])
+
+
+def add_transform_drive(driver, output, owner, source, input_channel):
+    """Adds one zero-gain local rotation or scale branch without replacing inputs."""
+    if not re.fullmatch(r"(?:rotate|scale)[XYZ]", output):
+        raise RuntimeError("无效的旋转或缩放输出。")
+    _validate_transform_drive_input(source, input_channel)
+    target = driver + "." + output
+    if not cmds.getAttr(target, settable=True) or cmds.listConnections(
+            target, source=True, destination=False):
+        raise RuntimeError("{} 已锁定、已有连接或动画。".format(target))
+    is_rotation = output.startswith("rotate")
+    rest = cmds.getAttr(target)
+    if is_rotation:
+        rest = om.MAngle(rest, om.MAngle.uiUnit()).asDegrees()
+    elif abs(rest) < 1e-8:
+        raise RuntimeError("基础缩放为 0，无法在该轴添加相对缩放。")
+
+    prefix = re.sub(r"[^a-zA-Z0-9_]", "_", _short(driver))
+    attr = "qcTransform_{}_{}Multiplier".format(prefix, output)
+    suffix = 1
+    while cmds.attributeQuery(attr, node=owner, exists=True):
+        attr = "qcTransform_{}_{}_{}Multiplier".format(prefix, suffix, output)
+        suffix += 1
+    multiplier = _ensure_attr(owner, attr, 0.0, -10.0, 10.0)
+    nodes = []
+
+    def make(node_type, role):
+        node = cmds.createNode(node_type, name="{}_{}_{}".format(prefix, output, role))
+        nodes.append(node)
+        return node
+
+    try:
+        gain = make("multiplyDivide", "Gain")
+        conversion = make("unitConversion", "Input")
+        pose = _driver_pose(driver)
+        input_plug = pose + ".qcPoseWeight" if pose else source + "." + input_channel
+        _connect(input_plug, conversion + ".input")
+        # The input is radians internally. Gain 1 gives 9 degrees of rotation
+        # or 10 percent of the rest scale for a 90-degree input.
+        per_degree = 0.1 if is_rotation else rest / 900.0
+        factor = per_degree * 90.0 if pose else math.degrees(per_degree)
+        cmds.setAttr(conversion + ".conversionFactor", factor)
+        _connect(conversion + ".output", gain + ".input1X")
+        _connect(multiplier, gain + ".input2X")
+
+        total = make("plusMinusAverage", "RestPlusOffset")
+        cmds.setAttr(total + ".input1D[0]", rest)
+        _connect(gain + ".outputX", total + ".input1D[1]")
+        if is_rotation:
+            result = make("unitConversion", "Output")
+            result_plug = result + ".output"
+            _connect(total + ".output1D", result + ".input")
+            cmds.setAttr(result + ".conversionFactor", math.radians(1.0))
+        else:
+            result = make("clamp", "Output")
+            result_plug = result + ".outputR"
+            _connect(total + ".output1D", result + ".inputR")
+            limits = sorted((rest * 0.001, rest * 1000.0))
+            cmds.setAttr(result + ".minR", limits[0])
+            cmds.setAttr(result + ".maxR", limits[1])
+
+        cmds.addAttr(gain, longName="qcTransformTarget", attributeType="message")
+        cmds.addAttr(gain, longName="qcTransformNodes", attributeType="message", multi=True)
+        _connect(driver + ".message", gain + ".qcTransformTarget")
+        for index, node in enumerate(nodes[1:]):
+            _connect(node + ".message", "{}.qcTransformNodes[{}]".format(gain, index))
+        cmds.connectAttr(result_plug, target)
+    except RuntimeError:
+        if nodes:
+            cmds.delete(nodes)
+        cmds.deleteAttr(multiplier)
+        raise
+    return attr
+
+
+def _ensure_default_transform_drives(driver, owner, source, input_channel):
+    """Preconnects free local rotate/scale axes in the caller's undo chunk."""
+    created = []
+    blocked = []
+    for kind in ("rotate", "scale"):
+        for axis in "XYZ":
+            output = kind + axis
+            if cmds.listConnections(driver + "." + output, source=True, destination=False):
+                continue
+            try:
+                attr = add_transform_drive(driver, output, owner, source, input_channel)
+            except RuntimeError as error:
+                blocked.append("{}（{}）".format(output, error))
+                continue
+            gain, _target, _channel = _transform_drive_info(owner, attr)
+            created.extend([gain] + _owned_transform_drive_nodes(gain))
+    if blocked:
+        cmds.warning("{} 的部分旋转／缩放轴无法自动连接：{}".format(
+            _short(driver), "；".join(blocked)))
+    return created
+
+
+def _rewire_transform_drive(gain, source, channel):
+    _validate_transform_drive_input(source, channel)
+    converters = cmds.listConnections(
+        gain + ".input1X", source=True, destination=False, type="unitConversion") or []
+    if not converters or converters[0] not in _owned_transform_drive_nodes(gain):
+        raise RuntimeError("找不到修型驱动的输入节点。")
+    _connect(source + "." + channel, converters[0] + ".input")
+    _rewire_multiplier_curves(gain + ".input2X", source + "." + channel)
+    return source + "." + channel
+
+
+def _remove_transform_drive(owner, attribute):
+    from CorrectiveMultiAxis import detach_channel_adjustments, reconnect_channel_adjustments
+
+    gain, target, channel = _transform_drive_info(owner, attribute)
+    if not gain:
+        raise RuntimeError("该旋转或缩放驱动已不存在。")
+    multipliers = _gain_multipliers(gain + ".input2X")
+    nodes = _owned_transform_drive_nodes(gain) + _gain_extra_nodes(gain + ".input2X")
+    output = target + "." + channel
+    current_input = cmds.listConnections(output, source=True, destination=False) or []
+    rest_nodes = [node for node in nodes if cmds.nodeType(node) == "plusMinusAverage"]
+    if not rest_nodes or any(node not in nodes for node in current_input):
+        raise RuntimeError("该通道已由其他节点接管，无法还原基础值。")
+    for drive in _additional_drives(gain):
+        _remove_additional_drive(drive)
+    rest = cmds.getAttr(rest_nodes[0] + ".input1D[0]")
+    if channel.startswith("rotate"):
+        rest = om.MAngle(rest, om.MAngle.kDegrees).asUnits(om.MAngle.uiUnit())
+    pose_adjustments = detach_channel_adjustments(target, channel)
+    cmds.delete(nodes + [gain])
+    cmds.setAttr(output, rest)
+    reconnect_channel_adjustments(pose_adjustments, target, channel)
+    for _side, plug in multipliers:
+        _delete_unused_multiplier(plug)
+
+
 def delete_surface_corrective(driver):
     """Deletes one surface driver, its skin joint, graph and private attrs."""
+    from CorrectiveMultiAxis import remove_target_adjustments
+
     if not (cmds.objExists(driver) and cmds.attributeQuery(
             "isQuaternionSurfaceDriver", node=driver, exists=True)):
         raise RuntimeError(
             "{} 不是自动表面修型驱动骨骼。".format(_short(driver)))
+    remove_target_adjustments(driver)
     graph_nodes, multiplier_plugs = _surface_driver_move_graph(driver)
+    for gain in cmds.listConnections(
+            driver + ".message", source=False, destination=True,
+            type="multiplyDivide") or []:
+        if cmds.attributeQuery("qcTransformTarget", node=gain, exists=True):
+            graph_nodes.extend(_owned_transform_drive_nodes(gain) +
+                               _gain_extra_nodes(gain + ".input2X") + [gain])
+            multiplier_plugs.extend(plug for _side, plug in _gain_multipliers(gain + ".input2X"))
+            for drive in _additional_drives(gain):
+                graph_nodes.extend(_additional_nodes(drive))
+                plug = _plug_source(drive + ".input2")
+                if plug:
+                    multiplier_plugs.append(plug)
     skin_joints = _skin_joints_for_driver(driver)
     constraint_nodes = []
     for skin in skin_joints:
@@ -2024,12 +2781,7 @@ def delete_surface_corrective(driver):
 
     removed_attrs = []
     for plug in multiplier_plugs:
-        node, attribute = plug.rsplit(".", 1)
-        if (cmds.objExists(node) and
-                cmds.attributeQuery(attribute, node=node, exists=True) and
-                not (cmds.listConnections(
-                    plug, source=True, destination=True) or [])):
-            cmds.deleteAttr(plug)
+        if _delete_unused_multiplier(plug):
             removed_attrs.append(plug)
     return skin_joints, graph_nodes, removed_attrs
 
@@ -2157,13 +2909,20 @@ def add_surface_move_axis(driver, axis, base_distance):
         raise RuntimeError("{} 找不到主位移向量。".format(_short(driver)))
     main_vector = main_vectors[0]
     distance_sources = cmds.listConnections(
-        main_vector + ".input2X", source=True, destination=False, plugs=True) or []
+        main_vector + ".input2X", source=True, destination=False, plugs=True,
+        skipConversionNodes=True) or []
     if not distance_sources:
         raise RuntimeError("{} 找不到主旋转位移距离。".format(_short(driver)))
     main_distance = distance_sources[0].rsplit(".", 1)[0]
+    if cmds.objExists(main_distance + ".isQuaternionAdditionalMix"):
+        original = cmds.listConnections(main_distance + ".input1D[0]", source=True,
+                                        destination=False, skipConversionNodes=True) or []
+        if not original:
+            raise RuntimeError("找不到主位移的原始倍率分支。")
+        main_distance = original[0]
 
-    multiplier_sources = cmds.listConnections(
-        main_distance + ".input2", source=True, destination=False, plugs=True) or []
+    multiplier_sources = [plug for _side, plug in _gain_multipliers(main_distance + ".input2")
+                          if not plug.rsplit(".", 1)[-1].startswith(DIRECTION_MULTIPLIER_PREFIX)]
     if not multiplier_sources:
         raise RuntimeError("{} 找不到源关节位移倍率属性。".format(_short(driver)))
     source_plug = multiplier_sources[0]
@@ -2195,7 +2954,11 @@ def add_surface_move_axis(driver, axis, base_distance):
     if axis == primary_axis:
         raise RuntimeError("{} 已使用 {} 作为主位移轴。".format(_short(driver), axis))
 
-    extra_attribute = _secondary_multiplier_name(label, axis)
+    if cmds.objExists(driver + ".isQuaternionMirroredCorrective"):
+        branch_name = re.sub(r"[^a-zA-Z0-9_]", "_", _short(driver))
+        extra_attribute = "qcManual_{}Move{}Multiplier".format(branch_name, axis)
+    else:
+        extra_attribute = _secondary_multiplier_name(label, axis)
     if cmds.attributeQuery(extra_attribute, node=source, exists=True):
         raise RuntimeError("{} 已有 {} 附加位移轴。".format(_short(driver), axis))
 
@@ -2276,9 +3039,101 @@ def _surface_driver_secondary_move_axes(driver):
         if axis != primary_axis)
 
 
+def _translation_axis_drive(driver, axis):
+    """Find the existing base branch for a chosen movement axis by its connections."""
+    _nodes, plugs = _surface_driver_move_graph(driver)
+    matches = {}
+    for plug in plugs:
+        owner, attribute = plug.rsplit(".", 1)
+        if (not attribute.endswith("Multiplier") or
+                attribute.startswith((ADDITIONAL_MULTIPLIER_PREFIX, DIRECTION_MULTIPLIER_PREFIX))):
+            continue
+        distance, angle = _movement_branch_nodes(owner, attribute, driver, axis)
+        if distance:
+            matches[distance] = owner, attribute, distance, angle
+    if len(matches) > 1:
+        raise RuntimeError("{} 有多条位移 {} 主分支，请从对应驱动行添加。".format(_short(driver), axis))
+    return next(iter(matches.values()), None)
+
+
+def _add_direction_to_output(owner, attribute, target, axis, output, output_axis, source, channel, positive, value):
+    """Append to the chosen output, or start its first movement branch directly."""
+    if output != "translate" or axis == output_axis:
+        _drive, added_attr = _add_direction_drive(owner, attribute, target, axis, output,
+                                                  source, channel, positive, value)
+        return owner, added_attr, target
+    if output_axis not in ("X", "Y", "Z"):
+        raise RuntimeError("请选择有效的修型骨骼位移轴。")
+    _validate_transform_drive_input(source, channel)
+    existing = _translation_axis_drive(target, output_axis)
+    if existing:
+        axis_owner, axis_attr, _distance, _angle = existing
+        _drive, added_attr = _add_direction_drive(axis_owner, axis_attr, target, output_axis, output,
+                                                  source, channel, positive, value)
+        return axis_owner, added_attr, target
+
+    reference, reference_angle = _movement_branch_nodes(owner, attribute, target, axis)
+    if not reference or _driver_pose(target):
+        raise RuntimeError("找不到可用的旋转位移驱动。")
+    base_distance = cmds.getAttr(reference_angle + ".input2")
+    translation = _plug_source(target + ".translate")
+    sum_node = translation.rsplit(".", 1)[0] if translation.endswith(".output3D") else None
+    destination = target + ".translate" + output_axis
+    if sum_node:
+        if cmds.nodeType(sum_node) != "plusMinusAverage" or cmds.getAttr(sum_node + ".operation") != 1:
+            raise RuntimeError("修型骨骼的位移求和节点不支持新增轴。")
+    elif not cmds.getAttr(destination, settable=True):
+        raise RuntimeError("{} 已锁定或已有其他位移输入。".format(destination))
+    manual = cmds.objExists(target + ".isQuaternionManualMoveTarget")
+    mirrored = cmds.objExists(target + ".isQuaternionMirroredCorrective")
+    label = _surface_label_from_driver(target, owner)
+    primary = _recorded_primary_move_axis(target) or (label[-1] if label else axis)
+    new_attr = _secondary_multiplier_name(label, output_axis) if label and not (manual or mirrored) else ""
+    if not new_attr or cmds.objExists(owner + "." + new_attr):
+        new_attr = _manual_multiplier_name(target, output_axis)
+        suffix = "Move" + output_axis + "Multiplier"
+        stem = new_attr.removesuffix(suffix)
+        index = 1
+        while cmds.objExists(owner + "." + new_attr):
+            new_attr = "{}_{}{}".format(stem, index, suffix)
+            index += 1
+    plug = _ensure_attr(owner, new_attr, 0.0, -10.0, 10.0)
+    cmds.setAttr(plug, value)
+    prefix = "{}_Secondary{}".format(_short(target), output_axis)
+    distance, graph = _make_rotation_distance(source, prefix, channel[-1], positive, base_distance, plug)
+    _set_boolean_marker(distance, "isQuaternionIndependentDirectionDrive")
+    _track_direction_drive_nodes(distance, graph)
+    if sum_node:
+        vector = cmds.createNode("multiplyDivide", name=prefix + "_RotationMoveVector")
+        if manual:
+            direction = _node_axis_in_parent_space(target, output_axis, sum_node + ".input3D[0]")
+            cmds.setAttr(vector + ".input1", *direction, type="double3")
+        else:
+            _configure_move_vector(vector, output_axis)
+        _connect_distance_to_vector(distance, vector)
+        indices = cmds.getAttr(sum_node + ".input3D", multiIndices=True) or []
+        _connect(vector + ".output", "{}.input3D[{}]".format(sum_node, max(indices, default=0) + 1))
+    else:
+        # Older hand-built graphs drive Translate components separately.
+        signed = cmds.createNode("multDoubleLinear", name=prefix + "_" + output_axis + "SignedRotationMoveDistance")
+        offset = cmds.createNode("addDoubleLinear", name=prefix + "_Translate" + output_axis + "Sum")
+        cmds.setAttr(signed + ".input2", 1.0)
+        cmds.setAttr(offset + ".input1", cmds.getAttr(destination))
+        _connect(distance + ".output", signed + ".input1")
+        _connect(signed + ".output", offset + ".input2")
+        _connect(offset + ".output", destination)
+
+    axes = tuple(dict.fromkeys((*_surface_driver_existing_move_axes(target), output_axis)))
+    _record_axis_metadata(target, _recorded_rotation_axis(target) or channel[-1], primary, axes)
+    _record_branch_input(target, output_axis, source, channel)
+    if label and not (manual or mirrored):
+        target = repair_corrective_bone_names(target, owner, label, move_axes=axes)
+    return owner, new_attr, target
+
+
 def remove_surface_move_axis(driver, axis):
-    """Removes one secondary movement branch from an automatic driver."""
-    if axis not in "XYZ":
+    """Removes one secondary movement branch from a corrective driver."""
+    if axis not in ("X", "Y", "Z"):
         raise RuntimeError("{} 不是有效的位移方向。".format(axis))
     if not (cmds.objExists(driver) and cmds.attributeQuery(
             "isQuaternionSurfaceDriver", node=driver, exists=True)):
@@ -2288,7 +3143,7 @@ def remove_surface_move_axis(driver, axis):
     primary_axis = _recorded_primary_move_axis(driver)
     if not primary_axis and label:
         primary_axis = label[-1]
-    if not label or not primary_axis:
+    if not primary_axis:
         raise RuntimeError("{} 无法识别主位移方向。".format(_short(driver)))
     if axis == primary_axis:
         raise RuntimeError(
@@ -2298,32 +3153,32 @@ def remove_surface_move_axis(driver, axis):
     if axis not in existing_axes:
         raise RuntimeError("{} 没有位移 {} 驱动。".format(_short(driver), axis))
 
-    attribute = _secondary_multiplier_name(label, axis)
-    _graph_nodes, multiplier_plugs = _surface_driver_move_graph(driver)
-    matching_plugs = [
-        plug for plug in multiplier_plugs
-        if plug.rsplit(".", 1)[-1] == attribute]
-    if len(matching_plugs) != 1:
+    branch = _translation_axis_drive(driver, axis)
+    if not branch:
         raise RuntimeError(
             "{} 找不到唯一的位移 {} 倍率分支。".format(_short(driver), axis))
-    multiplier_plug = matching_plugs[0]
-    source, _attribute = multiplier_plug.rsplit(".", 1)
-    distance_node, angle_node = _movement_branch_nodes(
-        source, attribute, driver, axis)
-    if not distance_node or not angle_node:
-        raise RuntimeError(
-            "{} 的位移 {} 计算分支不完整，未执行删除。".format(
-                _short(driver), axis))
+    source, attribute, distance_node, angle_node = branch
 
-    vector_node = None
-    for candidate in cmds.listConnections(
-            distance_node, source=False, destination=True,
-            type="multiplyDivide") or []:
+    output = _movement_offset_output(distance_node)
+    axis_nodes = []
+    for candidate in cmds.listConnections(output, source=False,
+                                          destination=True, type="multiplyDivide",
+                                          skipConversionNodes=True) or []:
         if (_vector_node_axis(candidate) == axis and
                 _branch_reaches_target(candidate, driver)):
-            vector_node = candidate
+            axis_nodes = [candidate]
             break
-    if not vector_node:
+    base_position = None
+    destination = driver + ".translate" + axis
+    if not axis_nodes:
+        offset_node = _plug_source(destination).rsplit(".", 1)[0]
+        if offset_node and cmds.nodeType(offset_node) == "addDoubleLinear":
+            signed_node = _plug_source(offset_node + ".input2").rsplit(".", 1)[0]
+            if (signed_node and re.search(r"_" + axis + r"SignedRotationMoveDistance\d*$", _short(signed_node)) and
+                    _plug_source(signed_node + ".input1") == output):
+                axis_nodes = [signed_node, offset_node]
+                base_position = cmds.getAttr(offset_node + ".input1")
+    if not axis_nodes:
         raise RuntimeError(
             "{} 找不到位移 {} 输出向量，未执行删除。".format(
                 _short(driver), axis))
@@ -2332,15 +3187,26 @@ def remove_surface_move_axis(driver, axis):
         plug.rsplit(".", 1)[0] for plug in cmds.listConnections(
             angle_node + ".input1", source=True,
             destination=False, plugs=True) or []]
-    cmds.delete([vector_node, distance_node, angle_node])
+    multiplier_plugs = _gain_multipliers(distance_node + ".input2")
+    if base_position is None:
+        for plug in cmds.listConnections(axis_nodes[0] + ".output", source=False,
+                                         destination=True, plugs=True) or []:
+            if re.search(r"\.input3D\[[1-9]\d*\]$", plug):
+                cmds.removeMultiInstance(plug, b=True)
+    for drive in _additional_drives(distance_node):
+        _remove_additional_drive(drive)
+    direction_nodes = (_additional_nodes(distance_node)
+                       if cmds.objExists(distance_node + ".isQuaternionIndependentDirectionDrive")
+                       else [distance_node, angle_node])
+    cmds.delete(axis_nodes + direction_nodes +
+                _gain_extra_nodes(distance_node + ".input2"))
+    if base_position is not None:
+        cmds.setAttr(destination, base_position)
     for input_node in previous_inputs:
         _delete_orphaned_channel_node(input_node)
 
-    if (cmds.objExists(source) and
-            cmds.attributeQuery(attribute, node=source, exists=True) and
-            not (cmds.listConnections(
-                multiplier_plug, source=True, destination=True) or [])):
-        cmds.deleteAttr(multiplier_plug)
+    for _side, plug in multiplier_plugs:
+        _delete_unused_multiplier(plug)
 
     for metadata_attr in (
             "qcMove{}Source".format(axis),
@@ -2358,8 +3224,9 @@ def remove_surface_move_axis(driver, axis):
     _record_axis_metadata(
         driver, _recorded_rotation_axis(driver), primary_axis,
         remaining_axes)
-    driver = repair_corrective_bone_names(
-        driver, source, label, move_axes=remaining_axes)
+    if label and not (cmds.objExists(driver + ".isQuaternionManualMoveTarget") or
+                      cmds.objExists(driver + ".isQuaternionMirroredCorrective")):
+        driver = repair_corrective_bone_names(driver, source, label, move_axes=remaining_axes)
     return driver, source, attribute
 
 
@@ -2458,6 +3325,11 @@ def create_for_joint(source, mesh, driver_parent, settings):
         raise RuntimeError("{} 已存在，请先删除该关节之前创建的修型系统。".format(root_name))
 
     surface_axes = _creation_surface_axes(settings)
+    preset = CREATE_PRESETS.get(settings.get("preset"), {})
+    preset_multipliers = preset.get("multipliers", {})
+    surface_inputs = settings.get("surface_inputs", preset.get("surface_inputs", {}))
+    swap_sides = (preset.get("swap_right_sides", False) and
+                  short.lower().endswith("_r"))
     base = cmds.xform(source, query=True, worldSpace=True, translation=True)
     probe_distance = settings["probe_distance"]
     surface_positions = {}
@@ -2486,7 +3358,6 @@ def create_for_joint(source, mesh, driver_parent, settings):
     cmds.scaleConstraint(source, root, maintainOffset=False, name=short + "_QC_Root_scaleConstraint")
     nodes = [root] + list(_make_root_quaternion_network(
         source, root, settings["inverse"], weight_attr))
-    positive_rotation = _positive_rotation_for(source, settings)
     # Skin corrective joints live directly under their selected source joint,
     # keeping every generated set inside the artist's existing joint hierarchy.
     skin_root = _make_skin_joint(
@@ -2494,73 +3365,50 @@ def create_for_joint(source, mesh, driver_parent, settings):
     nodes.append(skin_root)
 
     for surface_axis in surface_axes:
-        plus_surface, minus_surface = surface_positions[surface_axis]
-        plus_label = "Pos" + surface_axis
-        minus_label = "Neg" + surface_axis
-        extra_axes = _additional_move_axes(settings, surface_axis)
-        plus_attr = _ensure_attr(
-            source, "qc{}MoveMultiplier".format(plus_label),
-            0.0, -10.0, 10.0)
-        minus_attr = _ensure_attr(
-            source, "qc{}MoveMultiplier".format(minus_label),
-            0.0, -10.0, 10.0)
-        plus_distance, plus_move_nodes = _make_rotation_distance(
-            source, plus_label, settings["rotation_axis"], positive_rotation,
-            settings["base_distance"], plus_attr)
-        minus_distance, minus_move_nodes = _make_rotation_distance(
-            source, minus_label, settings["rotation_axis"], positive_rotation,
-            settings["base_distance"], minus_attr)
+        input_settings = surface_inputs.get(surface_axis, settings)
+        rotation_axis = input_settings["rotation_axis"]
+        input_channel = "rotate" + rotation_axis
+        positive_rotation = _positive_rotation_for(source, input_settings)
+        side_labels = ("Pos" + surface_axis, "Neg" + surface_axis)
+        preset_labels = side_labels[::-1] if swap_sides else side_labels
+        requested_axes = _additional_move_axes(settings, surface_axis)
+        for label, preset_label, position in zip(
+                side_labels, preset_labels, surface_positions[surface_axis]):
+            multipliers = preset_multipliers.get(preset_label, {})
+            extra_axes = [axis for axis in "XYZ" if axis != surface_axis and
+                          (axis in requested_axes or axis in multipliers)]
+            primary_attr = _ensure_attr(
+                source, "qc{}MoveMultiplier".format(label),
+                multipliers.get(surface_axis, 0.0), -10.0, 10.0)
+            distance, move_nodes = _make_rotation_distance(
+                source, label, rotation_axis, positive_rotation,
+                settings["base_distance"], primary_attr)
+            nodes.extend(move_nodes)
 
-        plus_extra_moves, minus_extra_moves = [], []
-        plus_extra_nodes, minus_extra_nodes = [], []
-        for extra_axis in extra_axes:
-            plus_extra_attr = _ensure_attr(
-                source, _secondary_multiplier_name(plus_label, extra_axis),
-                0.0, -10.0, 10.0)
-            minus_extra_attr = _ensure_attr(
-                source, _secondary_multiplier_name(minus_label, extra_axis),
-                0.0, -10.0, 10.0)
-            plus_extra_distance, plus_nodes_for_axis = _make_rotation_distance(
-                source, plus_label + "Secondary" + extra_axis,
-                settings["rotation_axis"], positive_rotation,
-                _second_distance_from_settings(settings), plus_extra_attr)
-            minus_extra_distance, minus_nodes_for_axis = _make_rotation_distance(
-                source, minus_label + "Secondary" + extra_axis,
-                settings["rotation_axis"], positive_rotation,
-                _second_distance_from_settings(settings), minus_extra_attr)
-            plus_extra_moves.append((extra_axis, plus_extra_distance))
-            minus_extra_moves.append((extra_axis, minus_extra_distance))
-            plus_extra_nodes.extend(plus_nodes_for_axis)
-            minus_extra_nodes.extend(minus_nodes_for_axis)
+            extra_moves = []
+            for axis in extra_axes:
+                attr = _ensure_attr(
+                    source, _secondary_multiplier_name(label, axis),
+                    multipliers.get(axis, 0.0), -10.0, 10.0)
+                extra_distance, extra_nodes = _make_rotation_distance(
+                    source, label + "Secondary" + axis, rotation_axis,
+                    positive_rotation, _second_distance_from_settings(settings), attr)
+                extra_moves.append((axis, extra_distance))
+                nodes.extend(extra_nodes)
 
-        plus, plus_nodes = _make_surface_driver(
-            source, root, plus_label, plus_surface, plus_distance,
-            additional_movements=plus_extra_moves)
-        minus, minus_nodes = _make_surface_driver(
-            source, root, minus_label, minus_surface, minus_distance,
-            additional_movements=minus_extra_moves)
-        move_axes = [surface_axis] + extra_axes
-        _record_axis_metadata(
-            plus, settings["rotation_axis"], surface_axis, move_axes)
-        _record_axis_metadata(
-            minus, settings["rotation_axis"], surface_axis, move_axes)
-        input_channel = "rotate" + settings["rotation_axis"]
-        for move_axis in move_axes:
-            _record_branch_input(plus, move_axis, source, input_channel)
-            _record_branch_input(minus, move_axis, source, input_channel)
-        _plus_driver_name, plus_skin_name = _automatic_corrective_names(
-            source, plus_label, move_axes)
-        _minus_driver_name, minus_skin_name = _automatic_corrective_names(
-            source, minus_label, move_axes)
-        skin_plus = _make_skin_joint(
-            plus, source, plus_skin_name)
-        skin_minus = _make_skin_joint(
-            minus, source, minus_skin_name)
-        nodes.extend(
-            plus_move_nodes + minus_move_nodes +
-            plus_extra_nodes + minus_extra_nodes +
-            [plus, minus, skin_plus, skin_minus] +
-            list(plus_nodes) + list(minus_nodes))
+            driver, driver_nodes = _make_surface_driver(
+                source, root, label, position, distance,
+                additional_movements=extra_moves)
+            move_axes = [surface_axis] + extra_axes
+            _record_axis_metadata(driver, rotation_axis, surface_axis, move_axes)
+            for axis in move_axes:
+                _record_branch_input(driver, axis, source, input_channel)
+            _driver_name, skin_name = _automatic_corrective_names(
+                source, label, move_axes)
+            skin = _make_skin_joint(driver, source, skin_name)
+            nodes.extend([driver, skin] + list(driver_nodes))
+            nodes.extend(_ensure_default_transform_drives(
+                driver, source, source, input_channel))
     return nodes
 
 
@@ -2569,12 +3417,156 @@ def _maya_main_window():
     return wrapInstance(int(pointer), QtWidgets.QWidget) if pointer else None
 
 
+class _MultiplierCurvePlot(QtWidgets.QWidget):
+    pointSelected = QtCore.Signal(int)
+    pointMoved = QtCore.Signal(int, float, float)
+
+    def __init__(self, parent=None, ordinate="倍率"):
+        super(_MultiplierCurvePlot, self).__init__(parent)
+        self.setMinimumHeight(240)
+        self.bounds = None
+        self.points = []
+        self.samples = []
+        self.selected = -1
+        self.value_limits = None
+        self.ordinate = ordinate
+        self.marker = None
+        self.handle_radius = 4.0
+        self.drag = None
+        self.drag_offset = QtCore.QPointF()
+        self.drag_preview = None
+
+    def set_curve(self, bounds, points, samples, selected, value_limits=None, marker=None):
+        self.bounds = bounds
+        self.points = points
+        self.samples = samples
+        self.selected = selected
+        self.value_limits = value_limits
+        self.marker = marker
+        self.update()
+
+    def _area(self):
+        return QtCore.QRectF(self.rect()).adjusted(52, 21, -19, -40)
+
+    def _position(self, angle, value):
+        area = self._area()
+        xmin, xmax, ymin, ymax = self.bounds
+        return QtCore.QPointF(area.left() + area.width() * (angle - xmin) / (xmax - xmin),
+                             area.bottom() - area.height() * (value - ymin) / (ymax - ymin))
+
+    @staticmethod
+    def _ticks(low, high):
+        span = (high - low) / 5.0
+        unit = 10.0 ** math.floor(math.log10(span))
+        step = next(candidate * unit for candidate in (1, 2, 2.5, 5, 10) if candidate * unit >= span)
+        return [i * step for i in range(math.ceil(low / step), math.floor(high / step) + 1)]
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QtGui.QColor("#252829"))
+        painter.setPen(QtGui.QColor("#aeb5b9"))
+        if not self.bounds:
+            painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, "请在驱动管理中选择倍率")
+            return
+        area = self._area()
+        xmin, xmax, ymin, ymax = self.bounds
+        painter.drawText(11, 16, self.ordinate)
+        painter.drawText(QtCore.QRectF(area.left(), area.bottom() + 19, area.width(), 20),
+                         QtCore.Qt.AlignmentFlag.AlignHCenter, "旋转角度 (°)")
+        start, end = MULTIPLIER_CURVE_ENDPOINTS
+        if xmin <= start and xmax >= end and xmax - xmin <= 1.2 * (end - start):
+            angle_ticks = [start + i * (end - start) / 4.0 for i in range(5)]
+        else:
+            angle_ticks = self._ticks(xmin, xmax)
+        for angle in angle_ticks:
+            x = self._position(angle, ymin).x()
+            painter.setPen(QtGui.QColor("#3f474a"))
+            painter.drawLine(QtCore.QPointF(x, area.top()), QtCore.QPointF(x, area.bottom()))
+            painter.setPen(QtGui.QColor("#aeb5b9"))
+            painter.drawText(QtCore.QRectF(x - 25, area.bottom() + 3, 50, 16),
+                             QtCore.Qt.AlignmentFlag.AlignHCenter, "{:g}".format(angle))
+        for value in self._ticks(ymin, ymax):
+            y = self._position(xmin, value).y()
+            painter.setPen(QtGui.QColor("#3f474a"))
+            painter.drawLine(QtCore.QPointF(area.left(), y), QtCore.QPointF(area.right(), y))
+            painter.setPen(QtGui.QColor("#aeb5b9"))
+            painter.drawText(QtCore.QRectF(0, y - 8, area.left() - 7, 16),
+                             QtCore.Qt.AlignmentFlag.AlignRight, "{:g}".format(value))
+        painter.setPen(QtGui.QColor("#576167"))
+        painter.drawRect(area)
+        painter.setClipRect(area)
+        if self.samples:
+            painter.setPen(QtGui.QPen(QtGui.QColor("#65a9cc"), 2.0))
+            painter.drawPolyline(QtGui.QPolygonF([self._position(*point) for point in self.samples]))
+        if self.marker is not None:
+            position = self._position(*self.marker)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#9ccfbf"), 1.0, QtCore.Qt.PenStyle.DashLine))
+            painter.drawLine(QtCore.QPointF(position.x(), area.top()),
+                             QtCore.QPointF(position.x(), area.bottom()))
+            painter.setPen(QtGui.QColor("#9ccfbf"))
+            painter.setBrush(QtGui.QColor("#9ccfbf"))
+            painter.drawEllipse(position, 3.0, 3.0)
+        for index, point in enumerate(self.points):
+            handle = (self.drag_preview if self.drag == index and self.drag_preview is not None
+                      else self._position(*point))
+            painter.setPen(QtGui.QPen(QtGui.QColor("#f0b266"), 1.5))
+            painter.setBrush(QtGui.QColor("#f0b266" if index == self.selected else "#252829"))
+            painter.drawEllipse(handle, self.handle_radius, self.handle_radius)
+
+    def mousePressEvent(self, event):
+        if event.button() != QtCore.Qt.MouseButton.LeftButton or not self.points:
+            return super(_MultiplierCurvePlot, self).mousePressEvent(event)
+        index = min(range(len(self.points)), key=lambda i:
+                    (self._position(*self.points[i]) - event.position()).manhattanLength())
+        if (self._position(*self.points[index]) - event.position()).manhattanLength() <= 12:
+            self.drag = index
+            self.drag_offset = self._position(*self.points[index]) - event.position()
+            self.pointSelected.emit(index)
+
+    def mouseMoveEvent(self, event):
+        if self.drag is not None:
+            area = self._area()
+            top, bottom = area.top(), area.bottom()
+            if self.value_limits:
+                minimum, maximum = self.value_limits
+                xmin = self.bounds[0]
+                top = max(top, self._position(xmin, maximum).y())
+                bottom = min(bottom, self._position(xmin, minimum).y())
+            position = event.position() + self.drag_offset
+            self.drag_preview = QtCore.QPointF(
+                max(area.left(), min(area.right(), position.x())),
+                max(top, min(bottom, position.y())))
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        index, point = self.drag, self.drag_preview
+        self.drag = self.drag_preview = None
+        if index is not None and point is not None:
+            xmin, xmax, ymin, ymax = self.bounds
+            area = self._area()
+            angle = xmin + (xmax - xmin) * (point.x() - area.left()) / area.width()
+            value = ymin + (ymax - ymin) * (area.bottom() - point.y()) / area.height()
+            original = self._position(*self.points[index])
+            angle = self.points[index][0] if abs(point.x() - original.x()) < 1e-6 else round(angle, 2)
+            value = self.points[index][1] if abs(point.y() - original.y()) < 1e-6 else round(value, 4)
+            self.pointMoved.emit(index, angle, value)
+        self.update()
+
+
 class _UI(QtWidgets.QDialog):
     """Maya 2025 / PySide6 interface for the corrective rig tools."""
 
     def __init__(self, parent=None):
         super(_UI, self).__init__(parent or _maya_main_window())
         self._driver_bindings = []
+        self._curve_binding = None
+        self._curve_keys = []
+        self._collision_reference = None
+        self._collision_proposal = None
+        self._curve_key_index = -1
+        self._driver_output = "translate"
+        self._last_driver_target = None
         self._slider_undo_open = False
         self._display_layers_initialized = False
         self._display_mode = None
@@ -2582,7 +3574,13 @@ class _UI(QtWidgets.QDialog):
         self._skin_display_count = 0
         self._active_driver_context_menu = None
         self._active_driver_context_item = None
+        self._direction_drive_dialog = None
         self._maya_callback_ids = []
+        self._selection_callback_id = None
+        self._follow_targets = set()
+        self._follow_timer = QtCore.QTimer(self)
+        self._follow_timer.setSingleShot(True)
+        self._follow_timer.timeout.connect(self._refresh_follow_selection)
         self._manager_history_refresh_pending = False
         self._last_axis_delete_source = None
         self.setObjectName(WINDOW)
@@ -2593,6 +3591,7 @@ class _UI(QtWidgets.QDialog):
         self.resize(640, 760)
         self._build_ui()
         self._apply_style()
+        self._refresh_pose_choices()
         self.driver_display_button.setChecked(True)
         self._display_mode = "driver"
         self._install_maya_callbacks()
@@ -2728,6 +3727,8 @@ class _UI(QtWidgets.QDialog):
         return container, content_layout
 
     def _build_ui(self):
+        from CorrectiveMultiAxis import Page
+
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
@@ -2786,7 +3787,15 @@ class _UI(QtWidgets.QDialog):
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._build_create_page(), "创建")
         self.tabs.addTab(self._build_add_rebuild_page(), "新增 / 重建")
-        self.tabs.addTab(self._build_driver_manager_page(), "驱动管理")
+        self._driver_manager_page = self._build_driver_manager_page()
+        self.tabs.addTab(self._driver_manager_page, "驱动管理")
+        self._multiplier_curve_page = self._build_multiplier_curve_page()
+        self.tabs.addTab(self._multiplier_curve_page, "倍率渐变")
+        self._multi_axis_page = Page(self)
+        self.tabs.addTab(self._multi_axis_page, "多轴修型")
+        self.tabs.addTab(self._build_mirror_page(), "镜像")
+        self.tabs.addTab(self._build_collision_page(), "碰撞")
+        self.tabs.currentChanged.connect(self._manager_tab_changed)
         root.addWidget(self.tabs, 1)
 
         self.status_frame = QtWidgets.QFrame()
@@ -2812,6 +3821,14 @@ class _UI(QtWidgets.QDialog):
 
         settings_group, settings_layout = self._group("创建参数")
         settings_form = self._form()
+        preset_items = [("通用（手动设置）", "general")]
+        preset_items.extend((preset["label"], key)
+                            for key, preset in CREATE_PRESETS.items())
+        self.create_preset = self._combo_data(preset_items)
+        self.create_preset.setToolTip("选择预设可带入旋转方向和初始位移倍率。")
+        for index, preset in enumerate(CREATE_PRESETS.values(), start=1):
+            self.create_preset.setItemData(
+                index, preset["hint"], QtCore.Qt.ItemDataRole.ToolTipRole)
         self.rotation_axis = self._combo(["X", "Y", "Z"], 2)
         self.rotation_sign = self._combo(["自动（Knee - / Elbow +）", "+", "-"])
         creation_axis_row, creation_axis_checks = self._axis_checks()
@@ -2820,10 +3837,13 @@ class _UI(QtWidgets.QDialog):
          self.create_axis_z) = creation_axis_checks
         self.create_axis_y.setChecked(True)
         self.weight = self._number(0.5, -1.0, 1.0, 0.05)
+        settings_form.addRow("预设", self.create_preset)
         settings_form.addRow("旋转驱动轴", self.rotation_axis)
         settings_form.addRow("弯曲方向", self.rotation_sign)
         settings_form.addRow("关节方向", creation_axis_row)
         settings_form.addRow("四元数权重（默认 +0.5）", self.weight)
+        self.create_settings_form = settings_form
+        self.manual_create_rows = (self.rotation_axis, self.rotation_sign, creation_axis_row)
         settings_layout.addLayout(settings_form)
 
         advanced, advanced_layout = self._collapsible("高级设置", expanded=False)
@@ -2840,6 +3860,7 @@ class _UI(QtWidgets.QDialog):
         advanced_layout.addLayout(advanced_form)
         settings_layout.addWidget(advanced)
         layout.addWidget(settings_group)
+        self.create_preset.currentIndexChanged.connect(self._apply_create_preset)
 
         create_button = QtWidgets.QPushButton("创建")
         create_button.setObjectName("primaryButton")
@@ -2976,6 +3997,16 @@ class _UI(QtWidgets.QDialog):
         source_row.addWidget(self.update_direction)
         source_row.addWidget(refresh_values)
         layout.addLayout(source_row)
+        self._translate_tools = (disconnect_button, reconnect_button, self.update_direction)
+
+        self.pose_row = QtWidgets.QWidget()
+        pose_row = QtWidgets.QHBoxLayout(self.pose_row)
+        pose_row.setContentsMargins(0, 0, 0, 0)
+        pose_row.addWidget(QtWidgets.QLabel("已记录的姿势"))
+        self.pose_choice = QtWidgets.QComboBox()
+        self.pose_choice.currentIndexChanged.connect(self._change_pose_scope)
+        pose_row.addWidget(self.pose_choice, 1)
+        layout.addWidget(self.pose_row)
 
         filter_row = QtWidgets.QHBoxLayout()
         self.driver_search = QtWidgets.QLineEdit()
@@ -3009,22 +4040,607 @@ class _UI(QtWidgets.QDialog):
         self.driver_tree.header().setSectionResizeMode(
             1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         self.driver_tree.itemDoubleClicked.connect(self._select_driver_tree_item)
+        self.driver_tree.currentItemChanged.connect(self._select_curve_row)
         self.driver_tree.setContextMenuPolicy(
             QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.driver_tree.customContextMenuRequested.connect(
             self._schedule_driver_channel_menu)
-        layout.addWidget(self.driver_tree, 1)
+        content = QtWidgets.QHBoxLayout()
+        content.setSpacing(8)
+        mode_buttons = QtWidgets.QVBoxLayout()
+        mode_buttons.setSpacing(6)
+        self.driver_modes = QtWidgets.QButtonGroup(self)
+        for mode, label in DRIVER_OUTPUTS.items():
+            button = QtWidgets.QPushButton(label)
+            button.setCheckable(True)
+            button.setObjectName("driverModeButton")
+            button.setFixedWidth(44)
+            button.setChecked(mode == self._driver_output)
+            button.clicked.connect(lambda _checked=False, output=mode: self._set_driver_output(output))
+            self.driver_modes.addButton(button)
+            mode_buttons.addWidget(button)
+        mode_buttons.addStretch(1)
+        content.addLayout(mode_buttons)
+        content.addWidget(self.driver_tree, 1)
+        layout.addLayout(content, 1)
 
         footer = QtWidgets.QHBoxLayout()
+        self.follow_driver_selection = QtWidgets.QCheckBox("跟随骨骼选择")
+        self.follow_driver_selection.setToolTip(
+            "在 Maya 中选中驱动骨骼或蒙皮修型骨骼，列表只显示所选骨骼的驱动。")
+        self.follow_driver_selection.toggled.connect(self._toggle_follow_selection)
+        footer.addWidget(self.follow_driver_selection)
+        self.show_multiplier_attributes = QtWidgets.QCheckBox("倍率属性")
+        self.show_multiplier_attributes.setToolTip("在当前列表中选择并调整所选修型骨骼的 Maya 倍率属性。")
+        self.show_multiplier_attributes.toggled.connect(self._toggle_multiplier_attributes)
+        footer.addWidget(self.show_multiplier_attributes)
         self.driver_summary = QtWidgets.QLabel("尚未读取驱动")
         self.driver_summary.setObjectName("hintLabel")
         reset_visible = QtWidgets.QPushButton("重置当前可见项")
         reset_visible.clicked.connect(self._reset_visible_driver_values)
+        self.add_transform_button = QtWidgets.QPushButton()
+        self.add_transform_button.clicked.connect(lambda: self._open_add_transform_drive())
+        self.add_transform_button.hide()
         footer.addWidget(self.driver_summary)
         footer.addStretch(1)
+        footer.addWidget(self.add_transform_button)
         footer.addWidget(reset_visible)
         layout.addLayout(footer)
         return page
+
+    def _manager_tab_changed(self, *_):
+        if self.tabs.currentWidget() is self._driver_manager_page:
+            self._refresh_pose_choices()
+            self._sync_curve_multiplier_control()
+        elif self.tabs.currentWidget() is self._multiplier_curve_page:
+            self._refresh_curve_editor()
+        elif self.tabs.currentWidget() is self._multi_axis_page:
+            self._multi_axis_page.refresh()
+        self._schedule_follow_selection()
+
+    def _build_mirror_page(self):
+        page, layout = self._page()
+        direction_group, direction_layout = self._group("镜像方向")
+        direction_form = self._form()
+        self.mirror_direction = self._combo_data([
+            ("左侧 → 右侧（_L → _R）", "_L"),
+            ("右侧 → 左侧（_R → _L）", "_R"),
+        ])
+        direction_form.addRow("从源侧复制到对侧", self.mirror_direction)
+        direction_layout.addLayout(direction_form)
+        layout.addWidget(direction_group)
+
+        for title, hint, all_label, selected_label, create in (
+                ("镜像骨骼及倍率",
+                 "补齐对侧缺少的修型骨骼，并镜像对应倍率和渐变。",
+                 "一键镜像整侧骨骼", "镜像所选骨骼", True),
+                ("只同步倍率及渐变",
+                 "在已有对侧骨骼上同步倍率及渐变，并补齐缺少的驱动。",
+                 "一键同步整侧倍率", "同步所选骨骼倍率", False),
+        ):
+            group, group_layout = self._group(title)
+            group_layout.addWidget(self._hint(hint))
+            row = QtWidgets.QHBoxLayout()
+            all_button = QtWidgets.QPushButton(all_label)
+            all_button.setObjectName("primaryButton")
+            all_button.setToolTip("读取场景中的整侧修型骨骼，无需在 Maya 中选择。")
+            all_button.clicked.connect(lambda checked=False, make=create: self._run_corrective_mirror(False, make))
+            selected_button = QtWidgets.QPushButton(selected_label)
+            selected_button.setToolTip("使用 Maya 中所选的源侧修型驱动骨骼或蒙皮修型骨骼。")
+            selected_button.clicked.connect(lambda checked=False, make=create: self._run_corrective_mirror(True, make))
+            row.addWidget(all_button, 1)
+            row.addWidget(selected_button, 1)
+            group_layout.addLayout(row)
+            layout.addWidget(group)
+        layout.addStretch(1)
+        return page
+
+    def _build_collision_page(self):
+        page, layout = self._page()
+        group, group_layout = self._group("检查选中关节")
+        form = self._form()
+        field, self.collision_mesh = self._selection_field("", "mesh")
+        self.collision_mesh.setPlaceholderText("留空时读取该关节的唯一蒙皮网格")
+        self.collision_mesh.textChanged.connect(self._clear_collision_reference)
+        form.addRow("表面网格", field)
+        self.collision_scope = self._combo_data([
+            ("仅所选顶点", "vertices"),
+            ("关节影响区域", "joint"),
+        ])
+        self.collision_scope.currentIndexChanged.connect(self._clear_collision_proposal)
+        form.addRow("检查范围", self.collision_scope)
+        self.collision_limit = self._number(2.0, 0.05, 20.0, 0.1)
+        form.addRow("单项倍率最大改动", self.collision_limit)
+        group_layout.addLayout(form)
+        group_layout.addWidget(self._hint("用源关节记录默认姿势。转到需要检查的角度后，在网格上选择顶点。"))
+        actions = QtWidgets.QHBoxLayout()
+        capture = QtWidgets.QPushButton("记录默认姿势")
+        capture.clicked.connect(self._record_collision_reference)
+        actions.addWidget(capture, 1)
+        self.collision_analyze = QtWidgets.QPushButton("检测并试调")
+        self.collision_analyze.setObjectName("primaryButton")
+        self.collision_analyze.clicked.connect(self._analyze_collision)
+        self.collision_analyze.setEnabled(False)
+        actions.addWidget(self.collision_analyze, 1)
+        group_layout.addLayout(actions)
+        layout.addWidget(group)
+
+        result, result_layout = self._group("试调结果")
+        self.collision_details = QtWidgets.QPlainTextEdit()
+        self.collision_details.setReadOnly(True)
+        self.collision_details.setPlaceholderText("记录默认姿势后可检测网格穿插。")
+        result_layout.addWidget(self.collision_details, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.collision_faces = QtWidgets.QPushButton("选择穿插点")
+        self.collision_faces.clicked.connect(self._select_collision_faces)
+        self.collision_faces.setEnabled(False)
+        self.collision_apply = QtWidgets.QPushButton("应用到当前角度")
+        self.collision_apply.setObjectName("primaryButton")
+        self.collision_apply.clicked.connect(self._apply_collision)
+        self.collision_apply.setEnabled(False)
+        row.addWidget(self.collision_faces, 1)
+        row.addWidget(self.collision_apply, 1)
+        result_layout.addLayout(row)
+        layout.addWidget(result, 1)
+        return page
+
+    @staticmethod
+    def _collision_joint(recorded=None):
+        joints = cmds.ls(selection=True, type="joint", long=True) or []
+        if len(joints) == 1:
+            return joints[0]
+        if not joints and recorded:
+            return recorded
+        raise RuntimeError("请只选择一个源关节，例如 Knee_L。")
+
+    def _clear_collision_proposal(self, *_):
+        self._collision_proposal = None
+        self.collision_apply.setEnabled(False)
+        self.collision_faces.setEnabled(False)
+        self.collision_faces.setText("选择穿插点" if self.collision_scope.currentData() == "vertices" else "选择穿插面")
+        self.collision_details.clear()
+
+    def _clear_collision_reference(self, *_):
+        self._collision_reference = None
+        self.collision_analyze.setEnabled(False)
+        self._clear_collision_proposal()
+
+    def _record_collision_reference(self, *_):
+        from CorrectiveCollision import record_reference
+
+        try:
+            joint = self._collision_joint()
+            mesh = self.collision_mesh.text().strip()
+            reference = record_reference(joint, mesh)
+        except (RuntimeError, ValueError) as error:
+            self._show_status(str(error), "warning")
+            return
+        self._clear_collision_reference()
+        self._collision_reference = reference
+        self.collision_analyze.setEnabled(True)
+        message = "已记录 {} 的默认姿势和 {} 个网格顶点。".format(_short(joint), len(reference.points))
+        self.collision_details.setPlainText(message)
+        self._show_status(message, "success")
+
+    def _analyze_collision(self, *_):
+        from CorrectiveCollision import analyze, selected_vertices
+
+        self._collision_proposal = None
+        self.collision_apply.setEnabled(False)
+        self.collision_faces.setEnabled(False)
+        progress = QtWidgets.QProgressDialog("正在试调所选关节的修型倍率…", "取消", 0, 100, self)
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(400)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        def update(step, total):
+            progress.setMaximum(total)
+            progress.setValue(step)
+            return not progress.wasCanceled()
+
+        try:
+            reference = self._collision_reference
+            joint = self._collision_joint(reference.joint)
+            vertices = selected_vertices(reference.shape) if self.collision_scope.currentData() == "vertices" else None
+            proposal = analyze(reference, joint, self.collision_limit.value(), update, vertices=vertices)
+        except (RuntimeError, ValueError) as error:
+            self.collision_details.setPlainText(str(error))
+            self._show_status(str(error), "warning")
+            return
+        finally:
+            progress.close()
+            progress.deleteLater()
+
+        self._collision_proposal = proposal
+        self.collision_faces.setEnabled(bool(proposal.before))
+        self.collision_apply.setEnabled(bool(proposal.changes))
+        angles = "、".join("{} {:g}°".format(_friendly_input_channel(channel), value)
+                          for channel, value in proposal.angles.items()
+                          if abs(value - proposal.reference.angles[channel]) >= 1e-3)
+        if proposal.vertices:
+            result = "所选 {} 个顶点 · 穿插点 {} → {}".format(
+                len(proposal.vertices), len(proposal.before), len(proposal.after))
+        else:
+            result = "穿插面组 {} → {}".format(len(proposal.before), len(proposal.after))
+        description = "{} · {} · {} 根附近修型骨骼\n{}".format(
+            _short(joint), angles, len(proposal.drivers), result)
+        details = [description]
+        if proposal.drivers:
+            details.append("试调位移倍率  " + "、".join(_short(driver) for driver in proposal.drivers))
+        details.extend("{} · {} {:.2f}° · {:.4f} → {:.4f}".format(
+            _short(gain.driver), _friendly_input_channel(gain.input.rsplit(".", 1)[-1]),
+            gain.angle, gain.value, value) for gain, value in proposal.changes)
+        if proposal.before and not proposal.drivers:
+            details.append("接触区附近没有可试调的位移驱动。")
+        elif proposal.before and not proposal.changes:
+            details.append("在保留周围轮廓的条件下，未找到能改善穿插的位移倍率。")
+        elif proposal.after:
+            details.append("局部试调后仍有穿插。")
+        self.collision_details.setPlainText("\n".join(details))
+        self._show_status(description.replace("\n", "，"), "warning" if proposal.after else "success")
+
+    def _select_collision_faces(self, *_):
+        proposal = self._collision_proposal
+        if not proposal or not cmds.objExists(proposal.reference.shape):
+            return
+        joint, shape = proposal.reference.joint, proposal.reference.shape
+        if proposal.vertices:
+            components = ["{}.vtx[{}]".format(shape, vertex) for vertex, _face in proposal.before]
+            cmds.select(components, replace=True)
+        else:
+            faces = sorted({face for pair in proposal.before for face in pair})
+            cmds.select([joint] + ["{}.f[{}]".format(shape, face) for face in faces], replace=True)
+
+    def _apply_collision(self, *_):
+        from CorrectiveCollision import apply_proposal
+
+        proposal = self._collision_proposal
+        if not proposal or not proposal.changes:
+            return
+        try:
+            joint = self._collision_joint(proposal.reference.joint)
+        except RuntimeError as error:
+            self._show_status(str(error), "warning")
+            return
+        chunk = COLLISION_CHUNK
+        if cmds.undoInfo(query=True, undoName=True) == chunk:
+            chunk += "（再次）"
+        selection = cmds.ls(selection=True, long=True) or []
+        error = None
+        cmds.undoInfo(openChunk=True, chunkName=chunk)
+        try:
+            apply_proposal(proposal, joint)
+            if (cmds.ls(selection=True, long=True) or []) != selection:
+                cmds.select(selection, replace=True)
+        except (RuntimeError, ValueError) as failure:
+            error = failure
+        finally:
+            cmds.undoInfo(closeChunk=True)
+        if error:
+            if cmds.undoInfo(query=True, undoName=True) == chunk:
+                cmds.undo()
+            self._show_status(str(error), "warning")
+            return
+        self._collision_proposal = None
+        self.collision_faces.setEnabled(False)
+        self.collision_apply.setEnabled(False)
+        self._load_driver_manager(nodes_override=[joint])
+        self._reveal_driver_manager_target(joint, proposal.changes[0][0].driver)
+        self._show_status("已在当前角度应用 {} 的 {} 项倍率。".format(_short(joint), len(proposal.changes)), "success")
+
+    def _build_multiplier_curve_page(self):
+        page, layout = self._page()
+        page.setObjectName("multiplierCurvePage")
+        actions = QtWidgets.QHBoxLayout()
+        self.curve_target_label = self._hint("请先在驱动管理中选择一条倍率。")
+        actions.addWidget(self.curve_target_label, 1)
+        self.enable_curve_button = QtWidgets.QPushButton("启用渐变")
+        self.enable_curve_button.setObjectName("primaryButton")
+        self.enable_curve_button.setToolTip("在 −180° 和 +180° 创建关键点，初始倍率沿用当前值。")
+        self.enable_curve_button.clicked.connect(self._enable_multiplier_curve)
+        actions.addWidget(self.enable_curve_button)
+        self.remove_curve_button = QtWidgets.QPushButton("恢复固定倍率")
+        self.remove_curve_button.setToolTip("移除渐变曲线，恢复启用前的倍率。可以撤销。")
+        self.remove_curve_button.clicked.connect(self._restore_fixed_multiplier)
+        actions.addWidget(self.remove_curve_button)
+        layout.addLayout(actions)
+
+        curve_info = QtWidgets.QHBoxLayout()
+        self.curve_input_label = self._hint("")
+        curve_info.addWidget(self.curve_input_label, 1)
+        curve_info.addWidget(QtWidgets.QLabel("纵轴范围"))
+        self.curve_y_view = self._combo_data([
+            ("宽范围", "wide"), ("自动贴合", "fit"), ("完整倍率范围", "full")])
+        self.curve_y_view.setToolTip("宽范围通常显示至少 10 个倍率单位。自动贴合适合微调，完整范围显示属性允许的上下限。")
+        self.curve_y_view.currentIndexChanged.connect(self._update_curve_y_view)
+        curve_info.addWidget(self.curve_y_view)
+        layout.addLayout(curve_info)
+        self.curve_plot = _MultiplierCurvePlot()
+        self.curve_plot.setToolTip("拖动关键点调整角度和倍率，或使用下方数值框精确输入。")
+        self.curve_plot.pointSelected.connect(self._select_curve_key)
+        self.curve_plot.pointMoved.connect(self._move_curve_key)
+        layout.addWidget(self.curve_plot, 1)
+
+        self.curve_key_controls = QtWidgets.QWidget()
+        controls = QtWidgets.QVBoxLayout(self.curve_key_controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        values = QtWidgets.QHBoxLayout()
+        self.curve_angle = self._number(0.0, -3600.0, 3600.0, 1.0)
+        self.curve_angle.setSuffix("°")
+        self.curve_value = self._number(0.0, -1000.0, 1000.0, 0.05)
+        self.curve_tangent = self._combo_data([
+            ("平滑", "auto"), ("线性", "linear"), ("阶梯", "step"), ("阶梯（下一点）", "stepnext")])
+        values.addWidget(QtWidgets.QLabel("角度"))
+        values.addWidget(self.curve_angle, 1)
+        values.addWidget(QtWidgets.QLabel("倍率"))
+        values.addWidget(self.curve_value, 1)
+        values.addWidget(QtWidgets.QLabel("插值"))
+        values.addWidget(self.curve_tangent, 1)
+        controls.addLayout(values)
+
+        key_actions = QtWidgets.QHBoxLayout()
+        current_angle = QtWidgets.QPushButton("读取当前角度")
+        current_angle.clicked.connect(self._read_curve_angle)
+        key_actions.addWidget(current_angle)
+        key_actions.addStretch(1)
+        add_key = QtWidgets.QPushButton("添加点")
+        add_key.clicked.connect(self._add_curve_key)
+        key_actions.addWidget(add_key)
+        self.update_curve_key_button = QtWidgets.QPushButton("更新选中点")
+        self.update_curve_key_button.clicked.connect(self._update_curve_key)
+        key_actions.addWidget(self.update_curve_key_button)
+        self.remove_curve_key_button = QtWidgets.QPushButton("删除选中点")
+        self.remove_curve_key_button.clicked.connect(self._delete_curve_key)
+        key_actions.addWidget(self.remove_curve_key_button)
+        controls.addLayout(key_actions)
+        layout.addWidget(self.curve_key_controls)
+        self._refresh_curve_editor()
+        return page
+
+    def _select_curve_row(self, item, _previous=None):
+        if item is None:
+            return  # QTreeWidget emits this while it rebuilds the same selection.
+        role = int(QtCore.Qt.ItemDataRole.UserRole)
+        data = self._driver_item_connection_data(item)
+        binding = None
+        if data and not item.data(0, role + 8):
+            owner, _base_attr, target, axis = data
+            binding = {"plug": "{}.{}".format(owner, item.data(0, role + 1)),
+                       "input": item.data(0, role + 4), "target": target,
+                       "axis": axis, "mode": item.data(0, role + 5)}
+        if binding != self._curve_binding:
+            self._curve_binding = binding
+            self._curve_key_index = -1
+        if self.tabs.currentWidget() is getattr(self, "_multiplier_curve_page", None):
+            self._refresh_curve_editor()
+
+    def _curve_y_bounds(self, samples):
+        ymin = min(value for _angle, value in samples)
+        ymax = max(value for _angle, value in samples)
+        padding = max(0.12, (ymax - ymin) * 0.15)
+        low, high = ymin - padding, ymax + padding
+        mode = self.curve_y_view.currentData()
+        minimum, maximum = self.curve_value.minimum(), self.curve_value.maximum()
+        if mode == "full":
+            return min(low, minimum), max(high, maximum)
+        if mode == "wide":
+            width = min(10.0, maximum - minimum)
+            left = max(minimum, min(maximum - width, (ymin + ymax - width) / 2.0))
+            return min(low, left), max(high, left + width)
+        return low, high
+
+    def _update_curve_y_view(self, *_):
+        if self.curve_plot.bounds and self.curve_plot.samples:
+            xmin, xmax = self.curve_plot.bounds[:2]
+            ymin, ymax = self._curve_y_bounds(self.curve_plot.samples)
+            self.curve_plot.bounds = xmin, xmax, ymin, ymax
+            self.curve_plot.update()
+
+    def _refresh_curve_editor(self):
+        binding = self._curve_binding
+        available = bool(binding and cmds.objExists(binding["plug"]))
+        plug = binding["plug"] if available else ""
+        curve = _multiplier_curve(plug)
+        rotation = _curve_rotation_input(binding["input"]) if available else False
+        self.enable_curve_button.setVisible(not curve)
+        self.enable_curve_button.setEnabled(bool(rotation and not _plug_source(plug) and
+                                                not cmds.getAttr(plug, lock=True)))
+        self.remove_curve_button.setVisible(bool(curve))
+        self.curve_key_controls.setEnabled(bool(curve))
+        self.curve_y_view.setEnabled(rotation)
+        self._curve_keys = []
+        if not available:
+            self.curve_target_label.setText("请先在驱动管理中选择一条倍率。")
+            self.curve_target_label.setToolTip("")
+            self.curve_input_label.clear()
+            self.curve_plot.set_curve(None, [], [], -1)
+            return
+        self.curve_target_label.setText("{}  ·  {} {}".format(
+            _short(binding["target"]), DRIVER_OUTPUTS[binding["mode"]], binding["axis"]))
+        self.curve_target_label.setToolTip(plug)
+        current = float(cmds.getAttr(plug))
+        if not rotation:
+            self.curve_input_label.setText("角度渐变适用于旋转输入。")
+            self.curve_plot.set_curve(None, [], [], -1)
+            return
+        input_node, input_channel = binding["input"].rsplit(".", 1)
+        description = "{}.{}  →  倍率 {:g}".format(_short(input_node), input_channel, current)
+        if not curve and _plug_source(plug):
+            description += "  ·  此倍率已有外部输入"
+        self.curve_input_label.setText(description)
+
+        if curve:
+            angles = cmds.keyframe(curve, query=True, floatChange=True) or []
+            values = cmds.keyframe(curve, query=True, valueChange=True) or []
+            self._curve_keys = list(zip(angles, values))
+        owner, attribute = plug.rsplit(".", 1)
+        minimum, maximum = self._attribute_range(owner, attribute, current)
+        self.curve_value.setRange(min([minimum] + [value for _angle, value in self._curve_keys]),
+                                  max([maximum] + [value for _angle, value in self._curve_keys]))
+        points = self._curve_keys or [(angle, current) for angle in MULTIPLIER_CURVE_ENDPOINTS]
+        first, last = points[0][0], points[-1][0]
+        margin = max(5.0, (last - first) * 0.07)
+        xmin, xmax = first - margin, last + margin
+        angles = sorted({xmin + (xmax - xmin) * i / 160.0 for i in range(161)} |
+                        {angle for angle, _value in points})
+        if self._curve_keys:
+            function = oma.MFnAnimCurve(om.MSelectionList().add(curve).getDependNode(0))
+            samples = [(angle, function.evaluate(angle)) for angle in angles]
+        else:
+            samples = [(xmin, current), (xmax, current)]
+        ymin, ymax = self._curve_y_bounds(samples)
+        self._curve_key_index = (max(0, min(self._curve_key_index, len(self._curve_keys) - 1))
+                                 if self._curve_keys else -1)
+        self.curve_plot.set_curve((xmin, xmax, ymin, ymax), self._curve_keys, samples,
+                                  self._curve_key_index, (self.curve_value.minimum(), self.curve_value.maximum()))
+        self._select_curve_key(self._curve_key_index)
+
+    def _select_curve_key(self, index):
+        selected = 0 <= index < len(self._curve_keys)
+        self._curve_key_index = index if selected else -1
+        self.update_curve_key_button.setEnabled(selected)
+        self.remove_curve_key_button.setEnabled(selected and len(self._curve_keys) > 1)
+        if not selected:
+            return
+        self.curve_plot.selected = index
+        self.curve_plot.update()
+        angle, value = self._curve_keys[index]
+        self.curve_angle.setValue(angle)
+        self.curve_value.setValue(value)
+        curve = _multiplier_curve(self._curve_binding["plug"])
+        tangents = cmds.keyTangent(curve, query=True, index=(index, index), outTangentType=True) or []
+        self.curve_tangent.setCurrentIndex(max(0, self.curve_tangent.findData(tangents[0])) if tangents else 0)
+
+    def _read_curve_angle(self, *_):
+        if self._curve_binding and _curve_rotation_input(self._curve_binding["input"]):
+            self.curve_angle.setValue(_rotation_degrees(self._curve_binding["input"]))
+
+    def _edit_multiplier_curve(self, edit):
+        cmds.undoInfo(openChunk=True, chunkName=MULTIPLIER_CURVE_CHUNK)
+        try:
+            edit()
+        except RuntimeError as error:
+            self._show_status(str(error), "error")
+        finally:
+            cmds.undoInfo(closeChunk=True)
+        self._refresh_curve_editor()
+        self._sync_curve_multiplier_control()
+
+    def _enable_multiplier_curve(self, *_):
+        binding = self._curve_binding
+        if binding and _curve_rotation_input(binding["input"]):
+            self._edit_multiplier_curve(lambda: _create_multiplier_curve(
+                binding["plug"], binding["input"]))
+
+    def _restore_fixed_multiplier(self, *_):
+        if self._curve_binding:
+            self._edit_multiplier_curve(lambda: _delete_multiplier_curve(self._curve_binding["plug"]))
+
+    def _add_curve_key(self, *_):
+        curve = _multiplier_curve(self._curve_binding["plug"]) if self._curve_binding else None
+        if not curve:
+            return
+        angle, value = self.curve_angle.value(), self.curve_value.value()
+        tangent = self.curve_tangent.currentData()
+
+        def add():
+            cmds.setKeyframe(curve, float=angle, value=value,
+                             inTangentType="linear" if tangent in ("step", "stepnext") else tangent,
+                             outTangentType=tangent)
+            angles = cmds.keyframe(curve, query=True, floatChange=True) or []
+            self._curve_key_index = min(range(len(angles)), key=lambda i: abs(angles[i] - angle))
+
+        self._edit_multiplier_curve(add)
+
+    def _update_curve_key(self, *_):
+        self._move_curve_key(self._curve_key_index, self.curve_angle.value(), self.curve_value.value(),
+                             self.curve_tangent.currentData())
+
+    def _move_curve_key(self, index, angle, value, tangent=None):
+        if not self._curve_binding or not 0 <= index < len(self._curve_keys):
+            return
+        curve = _multiplier_curve(self._curve_binding["plug"])
+        if not curve:
+            return
+        lower = self._curve_keys[index - 1][0] + 0.0001 if index else -math.inf
+        upper = self._curve_keys[index + 1][0] - 0.0001 if index + 1 < len(self._curve_keys) else math.inf
+        angle = min(max(lower, angle), upper) if lower < upper else self._curve_keys[index][0]
+        value = min(max(self.curve_value.minimum(), value), self.curve_value.maximum())
+
+        def move():
+            cmds.keyframe(curve, edit=True, index=(index, index), absolute=True,
+                          floatChange=angle, valueChange=value)
+            if tangent:
+                cmds.keyTangent(curve, edit=True, index=(index, index),
+                                inTangentType="linear" if tangent in ("step", "stepnext") else tangent,
+                                outTangentType=tangent)
+
+        self._edit_multiplier_curve(move)
+
+    def _delete_curve_key(self, *_):
+        index = self._curve_key_index
+        if self._curve_binding and len(self._curve_keys) > 1 and 0 <= index < len(self._curve_keys):
+            curve = _multiplier_curve(self._curve_binding["plug"])
+            if curve:
+                self._edit_multiplier_curve(lambda: cmds.cutKey(curve, index=(index, index), clear=True))
+
+    def _sync_curve_multiplier_control(self):
+        if not self._curve_binding or not cmds.objExists(self._curve_binding["plug"]):
+            return
+        plug = self._curve_binding["plug"]
+        for binding in self._driver_bindings:
+            if binding["plug"] == plug:
+                self._update_driver_controls(binding, float(cmds.getAttr(plug)))
+                self._set_multiplier_editability(binding)
+
+    def _refresh_pose_choices(self, selected=None):
+        if selected is None:
+            selected = self.pose_choice.currentData()
+        choices = []
+        for pose in cmds.ls("*.qcPoseWeight", objectsOnly=True, type="network", recursive=True) or []:
+            source = _pose_source(pose)
+            if source and cmds.objExists(pose + ".qcPoseLabel"):
+                choices.append(("{} · {}".format(_short(source), cmds.getAttr(pose + ".qcPoseLabel")), pose))
+        with QtCore.QSignalBlocker(self.pose_choice):
+            self.pose_choice.clear()
+            self.pose_choice.addItem("常规驱动", "")
+            for label, pose in sorted(choices):
+                self.pose_choice.addItem(label, pose)
+            self.pose_choice.setCurrentIndex(max(0, self.pose_choice.findData(selected)))
+        self.pose_row.setVisible(bool(choices))
+        self._change_pose_scope()
+
+    def _change_pose_scope(self, *_):
+        pose = self.pose_choice.currentData() or ""
+        source = _pose_source(pose)
+        sources = self._driver_manager_sources()
+        if source and source not in sources:
+            self._load_driver_manager(nodes_override=sources + [source])
+        else:
+            self._filter_driver_items()
+
+    def _set_driver_output(self, output):
+        if output == self._driver_output:
+            return
+        role = int(QtCore.Qt.ItemDataRole.UserRole)
+        current = self.driver_tree.currentItem()
+        if current:
+            target = current.data(0, role + 2)
+            if target:
+                self._last_driver_target = target
+        self._driver_output = output
+        for widget in self._translate_tools:
+            widget.setEnabled(output == "translate")
+        self.add_transform_button.setText("添加{}驱动…".format(DRIVER_OUTPUTS[output]))
+        self.add_transform_button.setVisible(output != "translate")
+        self._filter_driver_items()
+        if self._last_driver_target:
+            for binding in self._driver_bindings:
+                item = binding["item"]
+                if not item.isHidden() and item.data(0, role + 2) == self._last_driver_target:
+                    self.driver_tree.setCurrentItem(item)
+                    break
 
     def driver_tree_expand_all(self):
         self.driver_tree.expandAll()
@@ -3066,8 +4682,21 @@ class _UI(QtWidgets.QDialog):
         slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         slider.setRange(0, 2000)
         slider.setMinimumWidth(145)
-        slider.setToolTip(
-            "调整旋转/位移输入产生修型位移的倍率；输入处于中性值时不会移动骨骼。")
+        output = item.data(0, int(QtCore.Qt.ItemDataRole.UserRole) + 5)
+        pose = item.data(0, int(QtCore.Qt.ItemDataRole.UserRole) + 8)
+        if attribute == "quatCorrectiveWeight":
+            slider.setToolTip("调整四元数修型根跟随源关节旋转的权重。")
+        elif pose:
+            slider.setToolTip({
+                "translate": "完全匹配姿势时，倍率 1 沿选定轴移动 1 个场景单位。",
+                "rotate": "完全匹配姿势时，倍率 1 额外旋转 9°。",
+                "scale": "完全匹配姿势时，倍率 1 在该轴基础缩放上增加 10%。",
+            }[output])
+        else:
+            slider.setToolTip({
+                "rotate": "旋转输入为 90° 时，倍率 1 对应额外旋转 9°。",
+                "scale": "旋转输入为 90° 时，倍率 1 对应在基础缩放上增加 10%。",
+            }.get(output, "调整输入产生的修型位移倍率。"))
         slider.setValue(self._slider_position(current, minimum, maximum))
         spin = self._number(current, minimum, maximum, 0.05)
         spin.setFixedWidth(82)
@@ -3088,6 +4717,7 @@ class _UI(QtWidgets.QDialog):
             "attribute": attribute,
             "plug": plug,
             "item": item,
+            "container": container,
             "slider": slider,
             "spin": spin,
             "minimum": minimum,
@@ -3107,12 +4737,18 @@ class _UI(QtWidgets.QDialog):
             lambda checked=False, data=binding: self._apply_driver_value(
                 data, data["default"], True))
 
-        editable = bool(cmds.getAttr(plug, settable=True))
-        container.setEnabled(editable)
-        if not editable:
-            item.setToolTip(0, plug + "\n该属性已有输入连接或已锁定，不能在此编辑。")
+        self._set_multiplier_editability(binding)
         self._driver_bindings.append(binding)
         return container
+
+    @staticmethod
+    def _set_multiplier_editability(binding):
+        plug = binding["plug"]
+        curve = _multiplier_curve(plug)
+        editable = not curve and bool(cmds.getAttr(plug, settable=True))
+        binding["container"].setEnabled(editable)
+        binding["container"].setToolTip("此倍率由渐变曲线计算，可在“倍率渐变”页编辑。" if curve else
+                                      "" if editable else "此属性已有输入连接或已锁定。")
 
     def _driver_manager_sources(self):
         role = int(QtCore.Qt.ItemDataRole.UserRole)
@@ -3122,6 +4758,85 @@ class _UI(QtWidgets.QDialog):
             if source and cmds.objExists(source) and source not in sources:
                 sources.append(source)
         return sources
+
+    def _toggle_follow_selection(self, enabled):
+        self._update_selection_callback()
+        if not enabled:
+            self._filter_driver_items()
+        self._schedule_follow_selection()
+
+    def _toggle_multiplier_attributes(self, enabled):
+        self.driver_tree.headerItem().setText(0, "倍率属性" if enabled else "关节 / 驱动项目")
+        self.driver_tree.setTextElideMode(
+            QtCore.Qt.TextElideMode.ElideMiddle if enabled else QtCore.Qt.TextElideMode.ElideRight)
+        role = int(QtCore.Qt.ItemDataRole.UserRole)
+        for binding in self._driver_bindings:
+            item = binding["item"]
+            item.setText(0, self._driver_row_text(
+                item.data(0, role + 11), binding["node"], binding["attribute"]))
+        self._update_selection_callback()
+        self._filter_driver_items()
+        self._schedule_follow_selection()
+
+    def _driver_row_text(self, description, owner, attribute):
+        if self.show_multiplier_attributes.isChecked():
+            return "{}.{}".format(_short(owner), attribute)
+        return description
+
+    def _uses_driver_selection(self):
+        return self.follow_driver_selection.isChecked() or self.show_multiplier_attributes.isChecked()
+
+    def _update_selection_callback(self):
+        enabled = self._uses_driver_selection()
+        if enabled and self._selection_callback_id is None:
+            self._selection_callback_id = om.MEventMessage.addEventCallback(
+                "SelectionChanged", self._schedule_follow_selection)
+        elif not enabled and self._selection_callback_id is not None:
+            om.MMessage.removeCallback(self._selection_callback_id)
+            self._selection_callback_id = None
+            self._follow_targets.clear()
+            self._follow_timer.stop()
+
+    def _schedule_follow_selection(self, *_):
+        if (self._uses_driver_selection() and self.isVisible() and
+                self.tabs.currentWidget() is self._driver_manager_page):
+            self._follow_timer.start(50)
+
+    def _refresh_follow_selection(self):
+        if (not self._uses_driver_selection() or not self.isVisible() or
+                self.tabs.currentWidget() is not self._driver_manager_page or
+                self._active_driver_context_menu or self._direction_drive_dialog or self._slider_undo_open):
+            return
+        drivers = set()
+        for node in cmds.ls(selection=True, type="joint", long=True) or []:
+            driver = _surface_driver_from_selection(node)
+            if driver:
+                drivers.update(cmds.ls(driver, long=True) or [])
+        role = int(QtCore.Qt.ItemDataRole.UserRole)
+        if self.show_multiplier_attributes.isChecked():
+            self._read_driver_values(binding for binding in self._driver_bindings
+                                     if binding["item"].data(0, role + 2) in drivers)
+        if drivers == self._follow_targets:
+            self._filter_driver_items()
+            return
+        self._follow_targets = drivers
+        pose_scopes = {_driver_pose(driver) or "" for driver in drivers}
+        if len(pose_scopes) == 1 and not self.pose_choice.currentData():
+            scope = next(iter(pose_scopes))
+            index = self.pose_choice.findData(scope)
+            if index >= 0:
+                with QtCore.QSignalBlocker(self.pose_choice):
+                    self.pose_choice.setCurrentIndex(index)
+        sources = set(self._driver_manager_sources())
+        missing = set()
+        loaded = {binding["item"].data(0, role + 2) for binding in self._driver_bindings}
+        for driver in drivers - loaded:
+            for plug in _driver_multiplier_plugs(driver):
+                missing.update(cmds.ls(plug.rsplit(".", 1)[0], long=True) or [])
+        if missing:
+            self._load_driver_manager(nodes_override=sorted(sources | missing))
+        else:
+            self._filter_driver_items()
 
     def _capture_driver_tree_state(self):
         """Captures expansion, focus and scroll before rebuilding the tree."""
@@ -3165,9 +4880,11 @@ class _UI(QtWidgets.QDialog):
         for top_index in range(self.driver_tree.topLevelItemCount()):
             top = self.driver_tree.topLevelItem(top_index)
             source = top.data(0, role) or ""
-            top.setExpanded(any(
-                self._driver_state_node_matches(source, previous)
-                for previous in expanded_sources))
+            top.setExpanded(
+                ((self._uses_driver_selection() or self.pose_choice.currentData()) and
+                 not top.isHidden()) or
+                any(self._driver_state_node_matches(source, previous)
+                    for previous in expanded_sources))
             if not current_state:
                 continue
             for row_index in range(top.childCount()):
@@ -3185,8 +4902,7 @@ class _UI(QtWidgets.QDialog):
                 if same_source and same_attribute and same_axis:
                     restored_current = row
                     break
-            if restored_current:
-                break
+            # Continue restoring the expansion of groups below the active row.
 
         if restored_current and not restored_current.isHidden():
             self.driver_tree.setCurrentItem(restored_current)
@@ -3202,7 +4918,7 @@ class _UI(QtWidgets.QDialog):
     def _load_driver_manager(self, scan_scene=False, nodes_override=None):
         tree_state = self._capture_driver_tree_state()
         if nodes_override is not None:
-            nodes = [node for node in nodes_override if cmds.objExists(node)]
+            nodes = cmds.ls(nodes_override, long=True) or []
         elif scan_scene:
             nodes = (cmds.ls(type="joint", long=True) or [])
             nodes += (cmds.ls(type="transform", long=True) or [])
@@ -3226,7 +4942,10 @@ class _UI(QtWidgets.QDialog):
 
         self.driver_tree.clear()
         self._driver_bindings = []
+        poses_by_target = {}
         for node, attributes in sorted(node_attributes, key=lambda value: _short(value[0]).lower()):
+            additional_attrs = cmds.listAttr(node, userDefined=True,
+                                             string=ADDITIONAL_MULTIPLIER_PREFIX + "*") or []
             top = QtWidgets.QTreeWidgetItem(
                 ["{}    · {} 项".format(_short(node), len(attributes)), ""])
             top.setData(0, QtCore.Qt.ItemDataRole.UserRole, node)
@@ -3237,29 +4956,73 @@ class _UI(QtWidgets.QDialog):
             self.driver_tree.addTopLevelItem(top)
             rows = []
             for attribute in attributes:
-                target_driver, move_axis = _connected_multiplier_info(
-                    node, attribute)
-                input_plug = _movement_branch_input(
-                    node, attribute, target_driver, move_axis)
-                rows.append((attribute, target_driver, move_axis, input_plug))
+                mode = "rotate" if attribute == "quatCorrectiveWeight" else "translate"
+                independent_direction = 0
+                if TRANSFORM_MULTIPLIER_RE.match(attribute):
+                    gain, target_driver, channel = _transform_drive_info(node, attribute)
+                    if not gain:
+                        continue
+                    mode, move_axis = channel[:-1], channel[-1]
+                    input_plug = _upstream_transform_channel(gain)
+                else:
+                    target_driver, move_axis = _connected_multiplier_info(node, attribute)
+                    distance, angle = _movement_branch_nodes(node, attribute, target_driver, move_axis)
+                    input_plug = _upstream_transform_channel(angle) if angle else None
+                    if not input_plug and target_driver and move_axis:
+                        input_plug = _recorded_branch_input(target_driver, move_axis)
+                    if distance and cmds.objExists(distance + ".isQuaternionIndependentDirectionDrive"):
+                        independent_direction = {True: 1, False: -1, None: 0}[_single_bend_direction(angle)]
+                target_driver = (cmds.ls(target_driver, long=True) or [target_driver])[0] if target_driver else None
+                if target_driver and target_driver not in poses_by_target:
+                    poses_by_target[target_driver] = _driver_pose(target_driver)
+                rows.append((attribute, target_driver, move_axis, input_plug, mode, independent_direction))
 
             target_rows = {}
             system_rows = []
             for row in rows:
-                attribute, target_driver, move_axis, _input_plug = row
+                _attribute, target_driver, move_axis, _input_plug, _mode, _direction = row
                 if target_driver and move_axis:
                     target_rows.setdefault(target_driver, []).append(row)
                 else:
                     system_rows.append(row)
 
             def add_value_item(parent, row):
-                attribute, target_driver, move_axis, input_plug = row
+                attribute, target_driver, move_axis, input_plug, mode, independent_direction = row
+                gain_input = None
+                split = cmds.objExists(node + "." + DIRECTION_MULTIPLIER_PREFIX + attribute)
+                added = any(value.startswith(ADDITIONAL_MULTIPLIER_PREFIX + attribute + "_")
+                            for value in additional_attrs)
+                if target_driver and move_axis and (split or added):
+                    gain_input, signed_input = _gain_input_for_branch(
+                        node, attribute, target_driver, move_axis, mode)
+                values = _gain_multipliers(gain_input) if gain_input else []
+                direction = independent_direction
+                if not direction and added and gain_input and mode == "translate":
+                    positive = _single_bend_direction(signed_input.rsplit(".", 1)[0])
+                    direction = {True: 1, False: -1, None: 0}[positive]
+                for side, plug in values or [(None, node + "." + attribute)]:
+                    add_multiplier_item(parent, row, side, plug.rsplit(".", 1)[-1], direction=direction)
+                if gain_input and added:
+                    for drive in _additional_drives(gain_input.rsplit(".", 1)[0]):
+                        value_attribute, _channel, positive = _additional_definition(drive)
+                        if value_attribute:
+                            extra = (attribute, target_driver, move_axis, _additional_input(drive), mode, 0)
+                            add_multiplier_item(parent, extra, None, value_attribute,
+                                                drive=drive, direction=1 if positive else -1)
+
+            def add_multiplier_item(parent, row, side, value_attribute, drive="", direction=0):
+                attribute, target_driver, move_axis, input_plug, mode, independent_direction = row
+                pose = poses_by_target.get(target_driver)
+                if pose:
+                    input_plug = pose + ".qcPoseWeight"
                 label = _friendly_driver_row(
                     attribute, target_driver, move_axis,
-                    input_plug, node)
-                item = QtWidgets.QTreeWidgetItem([label, ""])
+                    None if pose else input_plug, node, mode, direction)
+                if side:
+                    label = ("输入正向 · " if side == 1 else "输入负向 · ") + label
+                item = QtWidgets.QTreeWidgetItem([self._driver_row_text(label, node, value_attribute), ""])
                 item.setData(0, QtCore.Qt.ItemDataRole.UserRole, node)
-                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 1, attribute)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 1, value_attribute)
                 item.setData(
                     0, int(QtCore.Qt.ItemDataRole.UserRole) + 2,
                     target_driver or "")
@@ -3269,21 +5032,33 @@ class _UI(QtWidgets.QDialog):
                 item.setData(
                     0, int(QtCore.Qt.ItemDataRole.UserRole) + 4,
                     input_plug or "")
-                tooltip = "属性：{}.{}".format(node, attribute)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 5, mode)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 6, attribute)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 7, side or 0)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 8, pose or "")
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 9, drive)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 10, direction)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 11, label)
+                item.setData(0, int(QtCore.Qt.ItemDataRole.UserRole) + 12, bool(independent_direction))
+                tooltip = "属性：{}.{}".format(node, value_attribute)
+                if side:
+                    tooltip += "\n该方向的倍率按输入变化的绝对量计算。"
                 if target_driver:
                     tooltip += "\n骨骼：{}".format(target_driver)
                 if input_plug:
                     tooltip += "\n输入：{}".format(input_plug)
+                if pose:
+                    tooltip += "\n姿势：{}".format(cmds.getAttr(pose + ".qcPoseLabel"))
                 if target_driver and move_axis:
-                    tooltip += "\n输出：{}.translate{}".format(
-                        target_driver, move_axis)
-                if target_driver and move_axis:
-                    tooltip += ("\n右键：选择输入通道或补充位移方向；"
-                                "连续按两次右键：更换连接对象。")
+                    tooltip += "\n输出：{}.{}{}".format(target_driver, mode, move_axis)
+                if drive:
+                    tooltip += "\n右键可切换旋转轴或删除这条新增方向驱动。"
+                elif target_driver and move_axis:
+                    tooltip += "\n右键：选择输入通道或管理驱动。"
                 item.setToolTip(0, tooltip)
                 parent.addChild(item)
                 self.driver_tree.setItemWidget(
-                    item, 1, self._driver_value_control(node, attribute, item))
+                    item, 1, self._driver_value_control(node, value_attribute, item))
 
             grouped = []
             for target_driver, group_rows in target_rows.items():
@@ -3319,6 +5094,8 @@ class _UI(QtWidgets.QDialog):
         else:
             message = "没有找到修型驱动数值。请选择源关节，或扫描场景。"
             self._show_status(message, "warning")
+        if self.show_multiplier_attributes.isChecked():
+            self._schedule_follow_selection()
 
     def _reveal_driver_manager_target(self, source, driver):
         """Expands and focuses the freshly created driver after a rescan."""
@@ -3334,7 +5111,7 @@ class _UI(QtWidgets.QDialog):
                 target = row.data(0, role + 2)
                 if target and _same_node(target, driver):
                     if top.isHidden() or row.isHidden():
-                        return False
+                        continue
                     self.driver_tree.setCurrentItem(row)
                     self.driver_tree.scrollToItem(row)
                     return True
@@ -3346,6 +5123,10 @@ class _UI(QtWidgets.QDialog):
             return
         keyword = self.driver_search.text().strip().lower()
         adjusted_only = self.driver_filter.currentIndex() == 1
+        following = self._uses_driver_selection()
+        pose = self.pose_choice.currentData() or ""
+        if pose and following:
+            following = any(_driver_pose(target) == pose for target in self._follow_targets)
         visible_items = 0
         visible_nodes = set()
 
@@ -3365,35 +5146,46 @@ class _UI(QtWidgets.QDialog):
                 target = row.data(0, role + 2) or ""
                 input_plug = row.data(0, role + 4) or ""
                 searchable = " ".join((
-                    row.text(0), binding["attribute"],
+                    row.text(0), row.data(0, role + 11) or "", binding["attribute"],
                     target, input_plug))
                 text_match = top_match or keyword in searchable.lower()
                 adjusted_match = (
                     not adjusted_only or
                     abs(binding["spin"].value() -
                         binding["default"]) > 1e-6)
-                visible = text_match and adjusted_match
+                visible = (row.data(0, role + 5) == self._driver_output and
+                           row.data(0, role + 8) == pose and
+                           text_match and adjusted_match and
+                           (not following or target in self._follow_targets))
                 row.setHidden(not visible)
                 if visible:
                     visible_in_top += 1
                     visible_items += 1
                     visible_nodes.add(node)
             top.setHidden(visible_in_top == 0)
-            if keyword and visible_in_top:
+            top.setText(0, "{}    · {} 项".format(_short(node), visible_in_top))
+            if (keyword or following or pose) and visible_in_top:
                 top.setExpanded(True)
-        self.driver_summary.setText(
-            "显示 {} 个关节 · {} 个驱动项".format(len(visible_nodes), visible_items))
+        if following and not self._follow_targets:
+            self.driver_summary.setText("请在 Maya 中选择修型骨骼")
+        else:
+            self.driver_summary.setText(
+                "显示 {} 个关节 · {} 个驱动项".format(len(visible_nodes), visible_items))
 
     def _refresh_driver_values(self):
+        refreshed = self._read_driver_values(self._driver_bindings)
+        self._filter_driver_items()
+        self._show_status("已刷新 {} 个驱动数值。".format(refreshed), "success")
+
+    def _read_driver_values(self, bindings):
         refreshed = 0
-        for binding in self._driver_bindings:
+        for binding in bindings:
             if not cmds.objExists(binding["plug"]):
                 continue
             value = float(cmds.getAttr(binding["plug"]))
             self._update_driver_controls(binding, value)
             refreshed += 1
-        self._filter_driver_items()
-        self._show_status("已刷新 {} 个驱动数值。".format(refreshed), "success")
+        return refreshed
 
     def _update_driver_controls(self, binding, value):
         spin = binding["spin"]
@@ -3407,10 +5199,13 @@ class _UI(QtWidgets.QDialog):
         slider.blockSignals(False)
 
     def _apply_driver_value(self, binding, value, update_controls=False):
+        if _multiplier_curve(binding["plug"]):
+            return
         try:
-            if not binding.get("neutral_checked"):
-                item = binding["item"]
-                role = int(QtCore.Qt.ItemDataRole.UserRole)
+            item = binding["item"]
+            role = int(QtCore.Qt.ItemDataRole.UserRole)
+            if (item.data(0, role + 5) == "translate" and
+                    not binding.get("neutral_checked")):
                 _normalize_legacy_branch_neutral(
                     binding["node"], binding["attribute"],
                     item.data(0, role + 2) or None,
@@ -3441,20 +5236,21 @@ class _UI(QtWidgets.QDialog):
         binding["slider"].blockSignals(False)
         self._apply_driver_value(binding, value)
 
-    def _begin_slider_edit(self):
+    def _begin_slider_edit(self, chunk="调整修型驱动数值"):
         if not self._slider_undo_open:
-            cmds.undoInfo(openChunk=True, chunkName="调整修型驱动数值")
+            cmds.undoInfo(openChunk=True, chunkName=chunk)
             self._slider_undo_open = True
 
     def _end_slider_edit(self):
         if self._slider_undo_open:
             cmds.undoInfo(closeChunk=True)
             self._slider_undo_open = False
+            self._schedule_follow_selection()
 
     def _reset_visible_driver_values(self):
         visible = [binding for binding in self._driver_bindings
                    if not binding["item"].isHidden() and
-                   not binding["item"].parent().isHidden()]
+                   not binding["item"].parent().isHidden() and binding["container"].isEnabled()]
         if not visible:
             self._show_status("当前没有可重置的驱动项。", "warning")
             return
@@ -3481,7 +5277,7 @@ class _UI(QtWidgets.QDialog):
             return None
         role = int(QtCore.Qt.ItemDataRole.UserRole)
         node = item.data(0, role)
-        attribute = item.data(0, role + 1)
+        attribute = item.data(0, role + 6) or item.data(0, role + 1)
         target = item.data(0, role + 2)
         move_axis = item.data(0, role + 3)
         if not (node and attribute and target and move_axis):
@@ -3502,8 +5298,14 @@ class _UI(QtWidgets.QDialog):
             return
         node, attribute, target, move_axis = data
         role = int(QtCore.Qt.ItemDataRole.UserRole)
+        output = item.data(0, role + 5)
+        pose = item.data(0, role + 8)
+        added_drive = item.data(0, role + 9)
+        independent_direction = item.data(0, role + 12)
         input_plug = item.data(0, role + 4) or ""
-        if not input_plug or not cmds.objExists(input_plug):
+        if added_drive and (not input_plug or not cmds.objExists(input_plug)):
+            input_plug = _additional_input(added_drive) or ""
+        elif output == "translate" and (not input_plug or not cmds.objExists(input_plug)):
             input_plug = _movement_branch_input(
                 node, attribute, target, move_axis) or ""
         current_channel = (input_plug.rsplit(".", 1)[-1]
@@ -3512,11 +5314,27 @@ class _UI(QtWidgets.QDialog):
                        if "." in input_plug else node)
 
         menu = QtWidgets.QMenu(self)
-        source_action = menu.addAction(
-            "连接对象：{}".format(_short(source_node)))
+        source_action = menu.addAction("姿势：{}".format(cmds.getAttr(pose + ".qcPoseLabel"))
+                                       if pose else "连接对象：{}".format(_short(source_node)))
         source_action.setEnabled(False)
         menu.addSeparator()
-        for group_label, channels in DRIVER_CHANNEL_GROUPS:
+        if _curve_rotation_input(input_plug) and not pose:
+            curve_action = menu.addAction("编辑倍率渐变…")
+            curve_action.triggered.connect(lambda checked=False: self._open_multiplier_curve_page(item))
+        if self.show_multiplier_attributes.isChecked():
+            plug = "{}.{}".format(node, item.data(0, role + 1))
+            copy = menu.addAction("复制属性名")
+            copy.triggered.connect(lambda checked=False: QtWidgets.QApplication.clipboard().setText(plug))
+        if not pose:
+            extend = menu.addAction("添加方向驱动…")
+            extend.triggered.connect(lambda checked=False: QtCore.QTimer.singleShot(
+                0, lambda: self._open_add_direction_drive(
+                    node, attribute, target, move_axis, output, source_node, current_channel)))
+        if not pose:
+            menu.addSeparator()
+        for group_label, channels in (() if pose else DRIVER_CHANNEL_GROUPS):
+            if (added_drive or independent_direction or output != "translate") and channels[0] != "rotateX":
+                continue
             menu.addSection(group_label)
             for channel in channels:
                 action = menu.addAction(channel)
@@ -3527,6 +5345,184 @@ class _UI(QtWidgets.QDialog):
                     self._change_driver_branch_input(
                         item, selected, source_node))
         menu.addSeparator()
+        if added_drive:
+            remove = menu.addAction("删除这条新增驱动")
+            remove.triggered.connect(lambda checked=False: QtCore.QTimer.singleShot(
+                0, lambda: self._delete_additional_row(node, added_drive)))
+        elif output != "translate":
+            add_drive = menu.addAction("添加{}驱动…".format(DRIVER_OUTPUTS[output]))
+            add_drive.triggered.connect(lambda: self._open_add_transform_drive(target))
+            delete_drive = menu.addAction("删除当前{} {} 驱动".format(
+                DRIVER_OUTPUTS[output], move_axis))
+            delete_drive.triggered.connect(
+                lambda: QtCore.QTimer.singleShot(
+                    0, lambda: self._delete_transform_drive(node, attribute, target)))
+        elif not pose:
+            self._add_translation_menu_actions(menu, target, move_axis)
+        if not pose:
+            menu.addSeparator()
+            change_object = menu.addAction("更换连接对象…")
+            change_object.triggered.connect(
+                lambda checked=False: self._open_driver_source_dialog(item))
+        self._active_driver_context_menu = menu
+        self._active_driver_context_item = item
+        if not pose:
+            menu.installEventFilter(self)
+        menu.exec(global_position)
+        if self._active_driver_context_menu is menu:
+            self._active_driver_context_menu = None
+            self._active_driver_context_item = None
+        menu.deleteLater()
+        self._schedule_follow_selection()
+
+    def _open_multiplier_curve_page(self, item):
+        self._select_curve_row(item)
+        self.tabs.setCurrentWidget(self._multiplier_curve_page)
+
+    def _open_add_direction_drive(self, owner, attribute, target, axis, output, source, channel):
+        if self._direction_drive_dialog:
+            self._direction_drive_dialog.raise_()
+            self._direction_drive_dialog.activateWindow()
+            return
+        gain, signed_input = _gain_input_for_branch(owner, attribute, target, axis, output)
+        if not gain:
+            self._show_status("找不到所选项目的计算链接。", "error")
+            return
+        identities = cmds.ls([owner, target], uuid=True) or []
+        current_axis = (channel[-1] if channel.startswith("rotate") else
+                        _recorded_rotation_axis(target) or "Z")
+        original_positive = (_single_bend_direction(signed_input.rsplit(".", 1)[0])
+                             if output == "translate" else None)
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("添加方向驱动")
+        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dialog.setMinimumWidth(480)
+        self._direction_drive_dialog = dialog
+        layout = QtWidgets.QVBoxLayout(dialog)
+        form = self._form()
+        form.addRow("修型骨骼", QtWidgets.QLabel(_short(target)))
+        movement_axis = None
+        if output == "translate":
+            movement_axis = self._combo_data([("位移 " + letter, letter) for letter in "XYZ"], "XYZ".index(axis))
+            form.addRow("修型骨骼位移方向", movement_axis)
+        else:
+            form.addRow("输出", QtWidgets.QLabel("{} {}".format(DRIVER_OUTPUTS[output], axis)))
+        source_row = QtWidgets.QHBoxLayout()
+        source_field = QtWidgets.QLineEdit(source)
+        source_field.setPlaceholderText("骨骼或控制器名称")
+        source_field.setClearButtonEnabled(True)
+        read_selection = QtWidgets.QPushButton("读取 Maya 选择")
+        source_row.addWidget(source_field, 1)
+        source_row.addWidget(read_selection)
+        form.addRow("旋转来源", source_row)
+        directions = [("旋转 {} {}".format(a, "+" if positive else "−"), ("rotate" + a, positive))
+                      for a in "XYZ" for positive in (True, False)]
+        index = "XYZ".index(current_axis) * 2 + (0 if original_positive is False else 1)
+        direction = self._combo_data(directions, index)
+        form.addRow("旋转驱动方向", direction)
+        value = self._number(0.0, -10.0, 10.0, 0.05)
+        form.addRow("倍率", value)
+        layout.addLayout(form)
+        feedback = self._hint("")
+        feedback.hide()
+        layout.addWidget(feedback)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok |
+            QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("添加驱动")
+        layout.addWidget(buttons)
+
+        def read_source(*_):
+            selection = cmds.ls(selection=True, long=True, type=["joint", "transform"]) or []
+            if len(selection) == 1:
+                source_field.setText(selection[0])
+                feedback.hide()
+            else:
+                feedback.setText("请在 Maya 中只选择一个驱动骨骼或控制器。")
+                feedback.show()
+
+        def add_drive():
+            try:
+                if ((cmds.ls([owner, target], uuid=True) or []) != identities or
+                        _gain_input_for_branch(owner, attribute, target, axis, output)[0] != gain):
+                    raise RuntimeError("原驱动已变化，请从驱动列表重新打开。")
+                new_source = self._resolve_driver_source_text(source_field.text())
+                new_channel, positive = direction.currentData()
+                _validate_transform_drive_input(new_source, new_channel)
+            except (RuntimeError, ValueError) as error:
+                feedback.setText(str(error))
+                feedback.show()
+                return
+
+            selection = om.MGlobal.getActiveSelectionList()
+            following = self._uses_driver_selection()
+            output_axis = movement_axis.currentData() if movement_axis else axis
+            chunk = ADDITIONAL_DRIVE_CHUNKS[0]
+            if cmds.undoInfo(query=True, undoName=True) == chunk:
+                chunk += "（再次）"
+            try:
+                cmds.undoInfo(openChunk=True, chunkName=chunk)
+                try:
+                    added_owner, added_attr, added_target = _add_direction_to_output(
+                        owner, attribute, target, axis, output, output_axis,
+                        new_source, new_channel, positive, value.value())
+                    if following:
+                        selected_target = self._skin_joint_for_driver(added_target) if self._display_mode == "skin" else None
+                        cmds.select(selected_target or added_target, replace=True)
+                    elif selection.length():
+                        cmds.select(selection.getSelectionStrings(), replace=True)
+                    else:
+                        cmds.select(clear=True)
+                finally:
+                    cmds.undoInfo(closeChunk=True)
+            except (RuntimeError, ValueError) as error:
+                if cmds.undoInfo(query=True, undoName=True) == chunk:
+                    cmds.undo()
+                feedback.setText(str(error))
+                feedback.show()
+                return
+
+            if following:
+                self._follow_targets = set(cmds.ls(added_target, long=True) or [])
+            self._last_axis_delete_source = added_owner
+            self._load_driver_manager(nodes_override=self._driver_manager_sources() + [added_owner])
+            for binding in self._driver_bindings:
+                item = binding["item"]
+                if binding["attribute"] == added_attr and _same_node(binding["node"], added_owner) and not item.isHidden():
+                    item.parent().setExpanded(True)
+                    self.driver_tree.setCurrentItem(item)
+                    self.driver_tree.scrollToItem(item)
+                    break
+            self._show_status("已添加 {} 的 {} {} → {} {}。".format(
+                _short(new_source), _friendly_input_channel(new_channel), "+" if positive else "−",
+                DRIVER_OUTPUTS[output], output_axis), "success")
+            dialog.accept()
+
+        def finished(*_):
+            self._direction_drive_dialog = None
+            self._schedule_follow_selection()
+
+        read_selection.clicked.connect(read_source)
+        source_field.textChanged.connect(feedback.hide)
+        buttons.accepted.connect(add_drive)
+        buttons.rejected.connect(dialog.reject)
+        dialog.finished.connect(finished)
+        dialog.show()
+
+    def _delete_additional_row(self, owner, drive):
+        try:
+            cmds.undoInfo(openChunk=True, chunkName=ADDITIONAL_DRIVE_CHUNKS[1])
+            try:
+                _remove_additional_drive(drive)
+            finally:
+                cmds.undoInfo(closeChunk=True)
+            self._last_axis_delete_source = owner
+            self._load_driver_manager(nodes_override=self._driver_manager_sources())
+            self._show_status("已删除这条新增驱动。", "success")
+        except RuntimeError as error:
+            self._show_status(str(error), "error")
+
+    def _add_translation_menu_actions(self, menu, target, move_axis):
         surface_driver = (_surface_driver_from_selection(target)
                           if cmds.objExists(target) else None)
         add_axes = menu.addAction("补充其他位移方向…")
@@ -3564,18 +5560,6 @@ class _UI(QtWidgets.QDialog):
             delete_axes.setToolTip("当前行没有可删除的附加位移驱动。")
         else:
             delete_axes.setToolTip("该功能仅适用于自动创建的表面修型骨骼。")
-        menu.addSeparator()
-        change_object = menu.addAction("更换连接对象…")
-        change_object.triggered.connect(
-            lambda checked=False: self._open_driver_source_dialog(item))
-        self._active_driver_context_menu = menu
-        self._active_driver_context_item = item
-        menu.installEventFilter(self)
-        menu.exec(global_position)
-        if self._active_driver_context_menu is menu:
-            self._active_driver_context_menu = None
-            self._active_driver_context_item = None
-        menu.deleteLater()
 
     def eventFilter(self, watched, event):
         if (watched is self._active_driver_context_menu and
@@ -3612,8 +5596,12 @@ class _UI(QtWidgets.QDialog):
             return
         node, attribute, target, move_axis = data
         role = int(QtCore.Qt.ItemDataRole.UserRole)
+        output = item.data(0, role + 5)
+        added_drive = item.data(0, role + 9)
         input_plug = item.data(0, role + 4) or ""
-        if not input_plug or not cmds.objExists(input_plug):
+        if added_drive and (not input_plug or not cmds.objExists(input_plug)):
+            input_plug = _additional_input(added_drive) or ""
+        elif output == "translate" and (not input_plug or not cmds.objExists(input_plug)):
             input_plug = _movement_branch_input(
                 node, attribute, target, move_axis) or ""
         current_source = (input_plug.rsplit(".", 1)[0]
@@ -3626,7 +5614,7 @@ class _UI(QtWidgets.QDialog):
         dialog.setModal(True)
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.addWidget(QtWidgets.QLabel(
-            "{} 位移当前读取 {}".format(move_axis, current_channel)))
+            "{} {} 当前读取 {}".format(DRIVER_OUTPUTS[output], move_axis, current_channel)))
         row = QtWidgets.QHBoxLayout()
         field = QtWidgets.QLineEdit(current_source)
         read_selection = QtWidgets.QPushButton("读取当前选择")
@@ -3654,6 +5642,97 @@ class _UI(QtWidgets.QDialog):
             source_node = self._resolve_driver_source_text(field.text())
             self._change_driver_branch_input(
                 item, current_channel, source_node)
+        except RuntimeError as error:
+            cmds.warning(str(error))
+            self._show_status(str(error), "error")
+
+    def _open_add_transform_drive(self, driver=None):
+        output = self._driver_output
+        if output not in ("rotate", "scale"):
+            return
+        title = "添加{}驱动".format(DRIVER_OUTPUTS[output])
+        if not driver:
+            selected = cmds.ls(selection=True, type="joint", long=True) or []
+            targets = [_surface_driver_from_selection(node) for node in selected]
+            unique = cmds.ls([node for node in targets if node], long=True) or []
+            unique = list(dict.fromkeys(unique))
+            if len(unique) > 1:
+                self._show_status("请只选择一根修型骨骼。", "warning")
+                return
+            current = self.driver_tree.currentItem()
+            role = int(QtCore.Qt.ItemDataRole.UserRole)
+            current_target = (current.data(0, role + 2)
+                              if current and not current.isHidden() else None)
+            driver = unique[0] if unique else (current_target or self._last_driver_target)
+        if (not driver or not cmds.objExists(driver) or not cmds.attributeQuery(
+                "isQuaternionSurfaceDriver", node=driver, exists=True)):
+            self._show_status("请在 Maya 或驱动列表里选一根修型骨骼。", "warning")
+            return
+        axes = [axis for axis in "XYZ" if cmds.getAttr(
+            driver + "." + output + axis, settable=True) and not cmds.listConnections(
+                driver + "." + output + axis, source=True, destination=False)]
+        if not axes:
+            self._show_status("这根骨骼的{}轴已有连接或已锁定。".format(DRIVER_OUTPUTS[output]), "warning")
+            return
+        try:
+            owner, source, channel = _transform_drive_source(driver)
+        except RuntimeError as error:
+            self._show_status(str(error), "error")
+            return
+
+        pose = _driver_pose(driver)
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        form = self._form()
+        form.addRow("修型骨骼", QtWidgets.QLabel(_short(driver)))
+        input_axis = self._combo(["X", "Y", "Z"], "XYZ".index(channel[-1]))
+        output_axis = self._combo(axes)
+        if pose:
+            form.addRow("姿势", QtWidgets.QLabel(cmds.getAttr(pose + ".qcPoseLabel")))
+        else:
+            form.addRow("旋转源", QtWidgets.QLabel(_short(source)))
+            form.addRow("输入旋转轴", input_axis)
+        form.addRow("输出{}轴".format(DRIVER_OUTPUTS[output]), output_axis)
+        layout.addLayout(form)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok |
+            QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._add_transform_drive(
+                driver, output + output_axis.currentText(), owner, source,
+                "rotate" + input_axis.currentText())
+
+    def _add_transform_drive(self, driver, output, owner, source, channel):
+        try:
+            cmds.undoInfo(openChunk=True, chunkName="添加修型旋转或缩放驱动")
+            try:
+                add_transform_drive(driver, output, owner, source, channel)
+            finally:
+                cmds.undoInfo(closeChunk=True)
+            self._last_driver_target = driver
+            self._load_driver_manager(nodes_override=self._driver_manager_sources() + [owner])
+            self._reveal_driver_manager_target(owner, driver)
+            self._show_status("已添加 {} 的{} {} 驱动，倍率为 0。".format(
+                _short(driver), DRIVER_OUTPUTS[output[:-1]], output[-1]), "success")
+        except RuntimeError as error:
+            cmds.warning(str(error))
+            self._show_status(str(error), "error")
+
+    def _delete_transform_drive(self, owner, attribute, driver):
+        try:
+            cmds.undoInfo(openChunk=True, chunkName="删除修型旋转或缩放驱动")
+            try:
+                _remove_transform_drive(owner, attribute)
+            finally:
+                cmds.undoInfo(closeChunk=True)
+            self._last_driver_target = driver
+            self._load_driver_manager(nodes_override=self._driver_manager_sources() + [owner])
+            self._show_status("已删除当前驱动并恢复基础值，可用 Ctrl+Z 撤销。", "success")
         except RuntimeError as error:
             cmds.warning(str(error))
             self._show_status(str(error), "error")
@@ -3789,6 +5868,9 @@ class _UI(QtWidgets.QDialog):
             self, old_target, new_target, changed_item, changed_input):
         """Updates affected rows in place without rebuilding/collapsing the tree."""
         role = int(QtCore.Qt.ItemDataRole.UserRole)
+        new_target = (cmds.ls(new_target, long=True) or [new_target])[0]
+        changed_branch = changed_item.data(0, role + 6)
+        changed_addition = changed_item.data(0, role + 9)
         for binding in self._driver_bindings:
             child = binding["item"]
             target = child.data(0, role + 2) or ""
@@ -3798,63 +5880,93 @@ class _UI(QtWidgets.QDialog):
                  _short(target) == _short(old_target)))
             if not same_target:
                 continue
+            if changed_addition and child != changed_item:
+                continue
             node = child.data(0, role)
             attribute = child.data(0, role + 1)
             move_axis = child.data(0, role + 3) or ""
-            input_plug = (changed_input if child is changed_item else
+            output = child.data(0, role + 5) or "translate"
+            changed = (child == changed_item if changed_addition else
+                       not child.data(0, role + 9) and child.data(0, role + 6) == changed_branch)
+            input_plug = (changed_input if changed else
                           (child.data(0, role + 4) or ""))
             child.setData(0, role + 2, new_target)
             child.setData(0, role + 4, input_plug)
-            child.setText(0, _friendly_driver_row(
-                attribute, new_target, move_axis, input_plug, node))
+            side = child.data(0, role + 7)
+            direction = {1: "输入正向 · ", -1: "输入负向 · "}.get(side, "")
+            sign = child.data(0, role + 10)
+            if changed and not (changed_addition or child.data(0, role + 12)):
+                sign = 0
+            child.setData(0, role + 10, sign)
+            label = direction + _friendly_driver_row(
+                attribute, new_target, move_axis, input_plug, node, output, sign)
+            child.setData(0, role + 11, label)
+            child.setText(0, self._driver_row_text(label, node, attribute))
             tooltip = "属性：{}.{}".format(node, attribute)
             tooltip += "\n骨骼：{}".format(new_target)
             if input_plug:
                 tooltip += "\n输入：{}".format(input_plug)
             if move_axis:
-                tooltip += "\n输出：{}.translate{}".format(
-                    new_target, move_axis)
-            tooltip += ("\n右键：选择输入通道或补充位移方向；"
-                        "连续按两次右键：更换连接对象。")
+                tooltip += "\n输出：{}.{}{}".format(new_target, output, move_axis)
+            if child.data(0, role + 9):
+                tooltip += "\n右键可切换旋转轴或删除这条新增方向驱动。"
+            else:
+                tooltip += "\n右键：选择输入通道或管理驱动。"
             child.setToolTip(0, tooltip)
+            if changed_addition:
+                self._read_driver_values([binding])
         self.driver_tree.setCurrentItem(changed_item)
+        self._select_curve_row(changed_item)
 
     def _change_driver_branch_input(self, item, channel, source_node):
         data = self._driver_item_connection_data(item)
         if not data:
             return
         node, attribute, target, move_axis = data
+        role = int(QtCore.Qt.ItemDataRole.UserRole)
+        output = item.data(0, role + 5)
+        added_drive = item.data(0, role + 9)
+        chunk = ADDITIONAL_DRIVE_CHUNKS[2] if added_drive else "修改修型驱动通道"
+        if added_drive and cmds.undoInfo(query=True, undoName=True) == chunk:
+            chunk += "（再次）"
         old_target = target
         try:
-            cmds.undoInfo(openChunk=True, chunkName="修改修型驱动通道")
+            cmds.undoInfo(openChunk=True, chunkName=chunk)
             try:
-                source_plug = rewire_movement_branch(
-                    node, attribute, target, move_axis,
-                    source_node, channel)
-                label = _surface_label_from_driver(
-                    target, node, attribute)
-                if label:
-                    move_axes = list(_recorded_move_axes(target))
-                    if not move_axes:
-                        move_axes = [label[-1]]
-                    if move_axis not in move_axes:
-                        move_axes.append(move_axis)
-                    _record_axis_metadata(
-                        target, _recorded_rotation_axis(target),
-                        label[-1], move_axes)
-                target = repair_corrective_bone_names(
-                    target, node, label)
+                if added_drive:
+                    source_plug = _rewire_additional_rotation(added_drive, source_node, channel)
+                elif output == "translate":
+                    source_plug = rewire_movement_branch(
+                        node, attribute, target, move_axis, source_node, channel)
+                    if not item.data(0, role + 12):
+                        label = _surface_label_from_driver(target, node, attribute)
+                        if label:
+                            move_axes = list(_recorded_move_axes(target)) or [label[-1]]
+                            if move_axis not in move_axes:
+                                move_axes.append(move_axis)
+                            _record_axis_metadata(
+                                target, _recorded_rotation_axis(target), label[-1], move_axes)
+                        target = repair_corrective_bone_names(target, node, label)
+                else:
+                    gain, _target, _channel = _transform_drive_info(node, attribute)
+                    if not gain:
+                        raise RuntimeError("找不到该修型驱动。")
+                    source_plug = _rewire_transform_drive(gain, source_node, channel)
             finally:
                 cmds.undoInfo(closeChunk=True)
-            if cmds.objExists(target):
+            if added_drive:
+                self._last_axis_delete_source = node
+            elif cmds.objExists(target):
                 cmds.select(target, replace=True)
             self._update_driver_items_after_rewire(
                 old_target, target, item, source_plug)
             self._show_status(
-                "已连接：{} → {} 的 {} 位移。".format(
-                    source_plug, _short(target), move_axis),
+                "已连接：{} → {} 的{} {}。".format(
+                    source_plug, _short(target), DRIVER_OUTPUTS[output], move_axis),
                 "success")
-        except RuntimeError as error:
+        except (RuntimeError, ValueError) as error:
+            if added_drive and cmds.undoInfo(query=True, undoName=True) == chunk:
+                cmds.undo()
             cmds.warning(str(error))
             self._show_status(str(error), "error")
 
@@ -3862,6 +5974,8 @@ class _UI(QtWidgets.QDialog):
         source_node = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
         target_node = item.data(
             0, int(QtCore.Qt.ItemDataRole.UserRole) + 2)
+        if target_node:
+            self._last_driver_target = target_node
         node = target_node or source_node
         if (self._display_mode == "skin" and target_node and
                 cmds.objExists(target_node) and
@@ -3879,7 +5993,7 @@ class _UI(QtWidgets.QDialog):
         return joints[0] if joints else None
 
     def _install_maya_callbacks(self):
-        """Listens only for history events; no polling or scene scanning."""
+        """Refreshes the displayed branches when edits are undone or redone."""
         for event_name in ("Undo", "Redo"):
             try:
                 callback_id = om.MEventMessage.addEventCallback(
@@ -3887,8 +6001,37 @@ class _UI(QtWidgets.QDialog):
                 self._maya_callback_ids.append(callback_id)
             except RuntimeError:
                 pass
+        for event in (om.MSceneMessage.kAfterNew, om.MSceneMessage.kAfterOpen):
+            self._maya_callback_ids.append(om.MSceneMessage.addCallback(
+                event, self._on_manager_scene_changed))
+
+    def _on_manager_scene_changed(self, *_):
+        QtCore.QTimer.singleShot(0, self._reset_manager_scene)
+
+    def _reset_manager_scene(self):
+        if not self.isVisible():
+            return
+        if self._direction_drive_dialog:
+            self._direction_drive_dialog.reject()
+        self._clear_collision_reference()
+        self._follow_targets.clear()
+        self._last_driver_target = None
+        self._last_axis_delete_source = None
+        self._curve_binding = None
+        self._curve_key_index = -1
+        self._driver_bindings = []
+        self.driver_tree.clear()
+        self._multi_axis_page.source.clear()
+        self._multi_axis_page.refresh("")
+        self._refresh_pose_choices("")
+        self._refresh_curve_editor()
+        self._schedule_follow_selection()
 
     def _remove_maya_callbacks(self):
+        self._follow_timer.stop()
+        if self._selection_callback_id is not None:
+            om.MMessage.removeCallback(self._selection_callback_id)
+            self._selection_callback_id = None
         for callback_id in self._maya_callback_ids:
             try:
                 om.MMessage.removeCallback(callback_id)
@@ -3898,25 +6041,45 @@ class _UI(QtWidgets.QDialog):
 
     def _on_maya_history_event(self, *_):
         """Schedules a tiny targeted refresh only for this tool's axis delete."""
+        from CorrectiveMultiAxis import CHUNK
+
+        if self.show_multiplier_attributes.isChecked():
+            self._schedule_follow_selection()
+        if self._curve_binding:
+            QtCore.QTimer.singleShot(0, self._refresh_curve_after_history)
         try:
             history_names = (
                 cmds.undoInfo(query=True, undoName=True) or "",
                 cmds.undoInfo(query=True, redoName=True) or "")
         except RuntimeError:
             return
-        chunk_name = "删除修型骨骼附加位移轴"
-        if not any(chunk_name in name for name in history_names):
+        if self.tabs.currentWidget() is self._multi_axis_page:
+            if any(CHUNK in name or "删除修型骨骼" in name for name in history_names):
+                QtCore.QTimer.singleShot(0, self._multi_axis_page.refresh)
+            if any(CHUNK in name for name in history_names):
+                return
+        chunks = ("删除修型骨骼附加位移轴", "添加修型旋转或缩放驱动",
+                  "删除修型旋转或缩放驱动", DIRECTION_UNDO_CHUNK,
+                  MIRROR_CORRECTIVE_CHUNK, COLLISION_CHUNK) + POSE_HISTORY_CHUNKS + ADDITIONAL_DRIVE_CHUNKS
+        if not any(chunk in name for name in history_names for chunk in chunks):
             return
-        if (self._manager_history_refresh_pending or
-                self.driver_tree.topLevelItemCount() == 0):
+        if self._manager_history_refresh_pending:
             return
         self._manager_history_refresh_pending = True
         QtCore.QTimer.singleShot(0, self._refresh_manager_after_history)
+
+    def _refresh_curve_after_history(self):
+        if not self.isVisible():
+            return
+        if self.tabs.currentWidget() is self._multiplier_curve_page:
+            self._refresh_curve_editor()
+        self._sync_curve_multiplier_control()
 
     def _refresh_manager_after_history(self):
         self._manager_history_refresh_pending = False
         if not self.isVisible():
             return
+        self._refresh_pose_choices()
         sources = self._driver_manager_sources()
         source = self._last_axis_delete_source
         if (source and cmds.objExists(source) and
@@ -3928,6 +6091,8 @@ class _UI(QtWidgets.QDialog):
             self._load_driver_manager(nodes_override=sources)
 
     def closeEvent(self, event):
+        if self._direction_drive_dialog:
+            self._direction_drive_dialog.reject()
         self._remove_maya_callbacks()
         if self._slider_undo_open:
             try:
@@ -3993,8 +6158,8 @@ class _UI(QtWidgets.QDialog):
             QTabBar::tab {
                 background: #333333;
                 color: #bdbdbd;
-                min-width: 120px;
-                padding: 9px 18px;
+                min-width: 64px;
+                padding: 9px 12px;
                 border: 1px solid #444444;
             }
             QTabBar::tab:selected {
@@ -4057,16 +6222,21 @@ class _UI(QtWidgets.QDialog):
                 color: white;
                 background: #784242;
             }
-            QPushButton#displayModeButton {
-                min-width: 58px;
+            QPushButton#displayModeButton, QPushButton#driverModeButton {
                 min-height: 24px;
-                padding: 0 8px;
                 color: #bdbdbd;
                 background: #292929;
                 border: 1px solid #505050;
                 border-radius: 3px;
             }
-            QPushButton#displayModeButton:checked {
+            QPushButton#displayModeButton {
+                min-width: 58px;
+                padding: 0 8px;
+            }
+            QPushButton#driverModeButton {
+                padding: 4px;
+            }
+            QPushButton#displayModeButton:checked, QPushButton#driverModeButton:checked {
                 color: white;
                 background: #397ca8;
                 border-color: #59a0c9;
@@ -4122,7 +6292,16 @@ class _UI(QtWidgets.QDialog):
                 margin: -5px 0;
                 border-radius: 6px;
             }
-            QScrollArea, QWidget#pageContent {
+            QWidget#multiplierCurvePage QLabel, QWidget#multiplierCurvePage QPushButton,
+            QWidget#multiplierCurvePage QDoubleSpinBox, QWidget#multiplierCurvePage QComboBox {
+                color: #dedede;
+            }
+            QWidget#multiplierCurvePage QPushButton:disabled,
+            QWidget#multiplierCurvePage QDoubleSpinBox:disabled,
+            QWidget#multiplierCurvePage QComboBox:disabled {
+                color: #858585;
+            }
+            QScrollArea, QWidget#pageContent, QWidget#multiplierCurvePage {
                 background: #303030;
                 border: none;
             }
@@ -4301,16 +6480,38 @@ class _UI(QtWidgets.QDialog):
             value = combo.currentText()
         return "自动" if value.startswith("自动") else value
 
+    def _apply_create_preset(self, *_):
+        preset = CREATE_PRESETS.get(self.create_preset.currentData())
+        for row in self.manual_create_rows:
+            self.create_settings_form.setRowVisible(row, preset is None)
+        if preset is None:
+            self.create_preset.setToolTip("按下方参数创建，新位移倍率从 0 开始。")
+            return
+        self.create_preset.setToolTip(
+            preset["hint"] + " 建议在中立姿势创建。")
+        self.weight.setValue(0.5)
+        self.base_distance.setValue(0.02)
+        self.inverse_quaternion.setChecked(False)
+
     def _settings(self):
-        surface_axes = [axis for axis, control in (
-            ("X", self.create_axis_x),
-            ("Y", self.create_axis_y),
-            ("Z", self.create_axis_z)) if control.isChecked()]
-        if not surface_axes:
-            raise RuntimeError("请至少勾选一个关节创建方向。")
+        preset_key = self.create_preset.currentData()
+        preset = CREATE_PRESETS.get(preset_key)
+        if preset is None:
+            surface_axes = [axis for axis, control in zip(
+                "XYZ", (self.create_axis_x, self.create_axis_y, self.create_axis_z))
+                if control.isChecked()]
+            if not surface_axes:
+                raise RuntimeError("请至少勾选一个关节创建方向。")
+            rotation_axis = self.rotation_axis.currentText()
+            bend_direction = self._bend_direction(self.rotation_sign)
+        else:
+            surface_axes = list(preset["surface_axes"])
+            rotation_axis = preset["rotation_axis"]
+            bend_direction = preset["bend_direction"]
         return {
-            "rotation_axis": self.rotation_axis.currentText(),
-            "bend_direction": self._bend_direction(self.rotation_sign),
+            "preset": preset_key,
+            "rotation_axis": rotation_axis,
+            "bend_direction": bend_direction,
             "surface_axes": surface_axes,
             "surface_axis": surface_axes[0],
             "probe_distance": self.probe_distance.value(),
@@ -4388,7 +6589,7 @@ class _UI(QtWidgets.QDialog):
             cmds.warning(message)
             self._show_status(message, "error")
             return
-        created, errors = [], []
+        created, created_sources, errors = [], [], []
         cmds.undoInfo(openChunk=True, chunkName="创建四元数修型骨骼")
         try:
             if not cmds.objExists(driver):
@@ -4398,6 +6599,7 @@ class _UI(QtWidgets.QDialog):
                 try:
                     created.extend(create_for_joint(
                         joint, mesh, driver, settings))
+                    created_sources.append(joint)
                 except RuntimeError as error:
                     errors.append("{}: {}".format(_short(joint), error))
             if created:
@@ -4415,7 +6617,11 @@ class _UI(QtWidgets.QDialog):
                         cmds.refresh(force=True)
         finally:
             cmds.undoInfo(closeChunk=True)
-        message = "已为 {} 个关节创建 {} 个节点。".format(len(selected), len(created))
+        if created_sources:
+            self._load_driver_manager(
+                nodes_override=self._driver_manager_sources() + created_sources)
+        message = "已为 {} 个关节创建 {} 个节点，已预接旋转和缩放。".format(
+            len(created_sources), len(created)) if created_sources else "未创建修型骨骼。"
         if errors:
             message += " 已跳过：" + " | ".join(errors)
             cmds.warning(message)
@@ -4434,6 +6640,62 @@ class _UI(QtWidgets.QDialog):
         if not resolved:
             raise RuntimeError("请选择 + / - 表面修型驱动骨骼，或其对应的蒙皮修型骨骼。")
         return resolved, ignored
+
+    def _run_corrective_mirror(self, use_selection, create_missing):
+        from CorrectiveJointMirror import mirror_batch
+
+        drivers, ignored = None, []
+        if use_selection:
+            try:
+                drivers, ignored = self._selected_surface_drivers()
+            except RuntimeError as error:
+                self._show_status(str(error), "warning")
+                return
+
+        chunk = MIRROR_CORRECTIVE_CHUNK
+        if cmds.undoInfo(query=True, undoName=True) == chunk:
+            chunk += "（再次）"
+        error = None
+        selection = cmds.ls(selection=True, long=True) or []
+        cmds.undoInfo(openChunk=True, chunkName=chunk)
+        try:
+            created, synced, count, skipped = mirror_batch(
+                self.mirror_direction.currentData(), selected=drivers, create_missing=create_missing)
+            if created:
+                layers = self._sync_bone_display_layers()
+                if self._display_mode and all(layers[:2]):
+                    self._apply_display_layer_visibility(self._display_mode, *layers[:2])
+            if (cmds.ls(selection=True, long=True) or []) != selection:
+                if selection:
+                    cmds.select(selection, replace=True)
+                else:
+                    cmds.select(clear=True)
+        except (RuntimeError, ValueError, TypeError) as failure:
+            error = failure
+        finally:
+            cmds.undoInfo(closeChunk=True)
+        if error:
+            if cmds.undoInfo(query=True, undoName=True) == chunk:
+                cmds.undo()
+            self._show_status(str(error), "error")
+            return
+
+        if ignored:
+            skipped.append("选择中包含非修型骨骼（{}）".format("、".join(ignored)))
+        affected = created + synced
+        if affected:
+            sources = self._driver_manager_sources() + [owner for _driver, owner in affected]
+            self._load_driver_manager(nodes_override=sources)
+            driver, owner = affected[0]
+            self._reveal_driver_manager_target(owner, driver)
+            message = "已处理 {} 根修型骨骼，新增 {} 根，镜像 {} 项倍率及渐变。".format(
+                len(affected), len(created), count)
+        else:
+            message = "当前范围内没有可镜像的修型骨骼或倍率。"
+        if skipped:
+            message += " 跳过 {} 项。{}。".format(len(skipped), skipped[0].rstrip("。"))
+            cmds.warning("镜像跳过的项目\n" + "\n".join(skipped))
+        self._show_status(message, "warning" if skipped or not affected else "success")
 
     def _selected_delete_targets(self):
         """Accepts individual surface joints as well as complete parent roots."""
@@ -4710,6 +6972,10 @@ _INSTANCE = None
 
 def show():
     global _INSTANCE
+    for module_name in ("CorrectiveMultiAxis", "CorrectiveJointMirror", "CorrectiveCollision"):
+        module = sys.modules.get(module_name)
+        if module is not None:
+            importlib.reload(module)
     # Remove a window left open by the earlier maya.cmds UI implementation.
     if cmds.window(WINDOW, exists=True):
         cmds.deleteUI(WINDOW)
